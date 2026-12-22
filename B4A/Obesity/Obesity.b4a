@@ -1,0 +1,4438 @@
+﻿Build1=Default,b4a.example
+File1=Best_SVM_Obesity.json
+File2=Obesity_KernelSHAP_Background.csv
+FileGroup1=Default Group
+FileGroup2=Default Group
+Group=Default Group
+Library1=core
+Library2=json
+ManifestCode='This code will be applied to the manifest file during compilation.~\n~'You do not need to modify it in most cases.~\n~'See this link for for more information: https://www.b4x.com/forum/showthread.php?p=78136~\n~AddManifestText(~\n~<uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34"/>~\n~<supports-screens android:largeScreens="true" ~\n~    android:normalScreens="true" ~\n~    android:smallScreens="true" ~\n~    android:anyDensity="true"/>)~\n~SetApplicationAttribute(android:icon, "@drawable/icon")~\n~SetApplicationAttribute(android:label, "$LABEL$")~\n~CreateResourceFromFile(Macro, Themes.LightTheme)~\n~'End of default text.~\n~
+NumberOfFiles=2
+NumberOfLibraries=2
+NumberOfModules=0
+Version=13.3
+@EndOfDesignText@
+
+#Region Project Attributes
+    #ApplicationLabel: Obesity AI
+    #VersionCode: 1
+    #VersionName: 1.0
+    #SupportedOrientations: portrait
+    #CanInstallToExternalStorage: False
+#End Region
+
+#Region Activity Attributes
+    #FullScreen: True
+    #IncludeTitle: True
+#End Region
+
+Sub Process_Globals
+
+	'====================================
+	' SVM MODEL
+	'====================================
+
+	Private SVMModel As Map
+	Private SupportVectors As List
+	Private Dual As List
+	Private Intercepts As List
+	Private Classes As List
+	Private NSupport As List
+
+	Private NumericMean As List
+	Private NumericScale As List
+	Private Categories As List
+
+	'====================================
+	' KERNEL SHAP
+	'====================================
+
+	Private BackgroundRows As List
+
+	Private PairWeights As List
+	Private PairBias As List
+
+	Private PairClassI(21) As Int
+	Private PairClassJ(21) As Int
+
+	Private SHAPCoalitionCount As Int = 256
+
+End Sub
+
+
+Sub Globals
+
+	'====================================
+	' USER INTERFACE
+	'====================================
+
+	Private MainScrollView As ScrollView
+	Private MainPanel As Panel
+
+	Private Selected As Map
+	Private RadioGroups As Map
+	Private SliderLabels As Map
+
+	Private ResultPanel As Panel
+	Private ResultTitle As Label
+	Private ResultScore As Label
+	Private ResultBase As Label
+	Private ResultSHAP As Label
+
+	Private SHAPPanel As Panel
+
+	Private PredictButton As Button
+	'====================================
+	' COUNTERFACTUAL USER INTERFACE
+	'====================================
+
+	Private CFPanel As Panel
+	Private TargetSpinner As Spinner
+	Private CFButton As Button
+	Private CFResultLabel As Label
+
+	Private CFCheckBoxes As Map
+	Private CFMutable As Map
+
+	'====================================
+	' COUNTERFACTUAL INPUT STATE
+	'====================================
+
+	Private LastInputValues As List
+	Private LastPredictedClass As Int
+	Private LastPredictionValid As Boolean
+
+	'====================================
+	' NSGA-II PARAMETERS
+	'====================================
+
+	Private CFPopulationSize As Int = 40
+	Private CFGenerations As Int = 30
+	Private CFMutationRate As Double = 0.15
+
+	Private CurrentTop As Int
+	Private PageWidth As Int
+
+	Private BackgroundCount As Int = 1689
+
+End Sub
+
+
+'==================================================
+' ACTIVITY CREATE
+'==================================================
+
+Sub Activity_Create(FirstTime As Boolean)
+
+	Activity.Color = Colors.RGB(245, 247, 250)
+	Activity.Title = "Obesity Prediction and Explanation"
+
+	'----------------------------------
+	' Initialize model
+	'----------------------------------
+
+	LoadSVMModel
+
+	If SVMModel.IsInitialized = False Then
+		ToastMessageShow("SVM model loading failed.", True)
+		Return
+	End If
+
+	'----------------------------------
+	' Load background dataset
+	'----------------------------------
+
+	LoadKernelBackground
+
+	If BackgroundRows.IsInitialized = False Then
+		ToastMessageShow("Background loading failed.", True)
+		Return
+	End If
+
+	If BackgroundRows.Size = 0 Then
+		ToastMessageShow("Background dataset is empty.", True)
+		Return
+	End If
+
+	'----------------------------------
+	' Prepare SVM coefficients
+	'----------------------------------
+
+	PrepareSVMKernelWeights
+
+	If PairWeights.IsInitialized = False Then
+		ToastMessageShow("SVM initialization failed.", True)
+		Return
+	End If
+
+	If PairWeights.Size <> 21 Then
+		ToastMessageShow("Invalid SVM pairwise coefficients.", True)
+		Return
+	End If
+
+	'----------------------------------
+	' Initialize UI variables
+	'----------------------------------
+
+	Selected.Initialize
+	RadioGroups.Initialize
+	SliderLabels.Initialize
+
+	CFCheckBoxes.Initialize
+	CFMutable.Initialize
+
+	LastPredictionValid = False
+
+	PageWidth = 100%x
+
+	'----------------------------------
+	' ScrollView
+	'----------------------------------
+
+	MainScrollView.Initialize(100%y)
+
+	Activity.AddView(MainScrollView, _
+        0, 0, 100%x, 100%y)
+
+	MainPanel.Initialize("")
+
+	MainPanel.Color = Colors.RGB(245, 247, 250)
+
+	MainScrollView.Panel.AddView(MainPanel, _
+        0, 0, 100%x, 100%y)
+
+	CurrentTop = 15dip
+
+	AddHeader
+
+	'==================================
+	' CATEGORICAL FEATURES
+	'==================================
+
+	AddRadioGroup("Gender", _
+        "Gender", _
+        Array As String("Female", "Male"), _
+        "Female")
+
+	AddRadioGroup("family_history_with_overweight", _
+        "Family history of overweight", _
+        Array As String("no", "yes"), _
+        "yes")
+
+	AddRadioGroup("FAVC", _
+        "Frequent consumption of high-calorie food", _
+        Array As String("no", "yes"), _
+        "no")
+
+	AddRadioGroup("CAEC", _
+        "Consumption of food between meals", _
+        Array As String("no", "Sometimes", "Frequently", "Always"), _
+        "Sometimes")
+
+	AddRadioGroup("SMOKE", _
+        "Smoking", _
+        Array As String("no", "yes"), _
+        "no")
+
+	AddRadioGroup("SCC", _
+        "Calories monitoring", _
+        Array As String("no", "yes"), _
+        "no")
+
+	AddRadioGroup("CALC", _
+        "Alcohol consumption", _
+        Array As String("no", "Sometimes", "Frequently", "Always"), _
+        "Sometimes")
+
+	AddRadioGroup("MTRANS", _
+        "Transportation method", _
+        Array As String("Automobile", "Bike", "Motorbike", _
+        "Public_Transportation", "Walking"), _
+        "Public_Transportation")
+
+	'==================================
+	' NUMERICAL FEATURES
+	'==================================
+
+	AddSlider("Age", _
+        "Age (years)", 14, 61, 21, 0, 0)
+
+	AddSlider("Height", _
+        "Height (cm)", 145, 198, 162, 0, 0)
+
+	AddSlider("Weight", _
+        "Weight (kg)", 39, 173, 64, 0, 0)
+
+	AddSlider("FCVC", _
+        "Vegetable consumption", 10, 30, 20, 1, 1)
+
+	AddSlider("NCP", _
+        "Number of main meals", 10, 40, 30, 1, 1)
+
+	AddSlider("CH2O", _
+        "Daily water consumption", 10, 30, 20, 1, 1)
+
+	AddSlider("FAF", _
+        "Physical activity", 0, 30, 10, 1, 1)
+
+	AddSlider("TUE", _
+        "Technology usage", 0, 20, 0, 1, 1)
+
+	'==================================
+	' PREDICTION BUTTON
+	'==================================
+
+	PredictButton.Initialize("PredictButton")
+
+	PredictButton.Text = "PREDICT & EXPLAIN"
+	PredictButton.TextSize = 17
+	PredictButton.TextColor = Colors.White
+	PredictButton.Color = Colors.RGB(25, 105, 190)
+
+	MainPanel.AddView(PredictButton, _
+        20dip, CurrentTop + 10dip, _
+        PageWidth - 40dip, 55dip)
+
+	CurrentTop = CurrentTop + 80dip
+
+	'==================================
+	' RESULT PANEL
+	'==================================
+
+	ResultPanel.Initialize("")
+	ResultPanel.Color = Colors.White
+
+	MainPanel.AddView(ResultPanel, _
+        15dip, CurrentTop, _
+        PageWidth - 30dip, 210dip)
+
+	ResultTitle.Initialize("")
+
+	ResultTitle.Text = "Prediction result"
+	ResultTitle.TextSize = 17
+	ResultTitle.TextColor = Colors.RGB(30, 60, 100)
+
+	MainPanel.AddView(ResultTitle, _
+        27dip, CurrentTop + 10dip, _
+        PageWidth - 60dip, 35dip)
+
+	ResultScore.Initialize("")
+
+	ResultScore.TextSize = 14
+	ResultScore.TextColor = Colors.Black
+
+	MainPanel.AddView(ResultScore, _
+        27dip, CurrentTop + 52dip, _
+        PageWidth - 60dip, 25dip)
+
+	ResultBase.Initialize("")
+
+	ResultBase.TextSize = 14
+	ResultBase.TextColor = Colors.DarkGray
+
+	MainPanel.AddView(ResultBase, _
+        27dip, CurrentTop + 85dip, _
+        PageWidth - 60dip, 25dip)
+
+	ResultSHAP.Initialize("")
+
+	ResultSHAP.TextSize = 14
+	ResultSHAP.TextColor = Colors.DarkGray
+
+	MainPanel.AddView(ResultSHAP, _
+        27dip, CurrentTop + 118dip, _
+        PageWidth - 60dip, 25dip)
+
+	Dim Note As Label
+	Note.Initialize("")
+
+	Note.Text = "Voting score is not a probability."
+	Note.TextSize = 11
+	Note.TextColor = Colors.Gray
+
+	MainPanel.AddView(Note, _
+        27dip, CurrentTop + 155dip, _
+        PageWidth - 60dip, 25dip)
+
+	ResultPanel.Visible = False
+
+	CurrentTop = CurrentTop + 230dip
+
+	'==================================
+	' SHAP PANEL
+	'==================================
+
+	SHAPPanel.Initialize("")
+
+	SHAPPanel.Color = Colors.White
+
+	MainPanel.AddView(SHAPPanel, _
+        15dip, CurrentTop, _
+        PageWidth - 30dip, 1dip)
+
+	SHAPPanel.Visible = False
+
+	BuildCounterfactualUI
+
+	MainPanel.Height = CurrentTop + 30dip
+
+	MainScrollView.Panel.Height = MainPanel.Height
+
+End Sub
+
+
+'==================================================
+' LOAD SVM JSON MODEL
+'==================================================
+
+Public Sub LoadSVMModel
+
+	Try
+
+		Dim Parser As JSONParser
+		Dim JSONText As String
+
+		JSONText = File.ReadString( _
+            File.DirAssets, _
+            "Best_SVM_Obesity.json")
+
+		Parser.Initialize(JSONText)
+
+		SVMModel = Parser.NextObject
+
+		SupportVectors = SVMModel.Get("support_vectors")
+		Dual = SVMModel.Get("dual_coef")
+		Intercepts = SVMModel.Get("intercept")
+		Classes = SVMModel.Get("classes")
+		NSupport = SVMModel.Get("n_support")
+
+		NumericMean = SVMModel.Get("numeric_mean")
+		NumericScale = SVMModel.Get("numeric_scale")
+
+		Categories = SVMModel.Get("categorical_categories")
+
+		If SVMModel.Get("kernel") <> "linear" Then
+
+			Log("Error: Linear SVM required.")
+
+			Return
+
+		End If
+
+		If SupportVectors.Size <> 248 Then
+
+			Log("Invalid support vectors.")
+
+			Return
+
+		End If
+
+		If Dual.Size <> 6 Then
+
+			Log("Invalid dual coefficient dimensions.")
+
+			Return
+
+		End If
+
+		If Intercepts.Size <> 21 Then
+
+			Log("Invalid intercept dimensions.")
+
+			Return
+
+		End If
+
+		If Classes.Size <> 7 Then
+
+			Log("Invalid number of classes.")
+
+			Return
+
+		End If
+
+		If Categories.Size <> 8 Then
+
+			Log("Invalid categorical information.")
+
+			Return
+
+		End If
+
+		Log("SVM model loaded successfully.")
+
+		Log("Support vectors: " & SupportVectors.Size)
+
+		Log("Number of classes: " & Classes.Size)
+
+	Catch
+
+		Log("Model loading error: " & LastException)
+
+	End Try
+
+End Sub
+
+
+'==================================================
+' LOAD KERNELSHAP BACKGROUND CSV
+'==================================================
+
+Public Sub LoadKernelBackground
+
+	Try
+
+		BackgroundRows.Initialize
+
+		Dim Lines As List
+
+		Lines = File.ReadList( _
+            File.DirAssets, _
+            "Obesity_KernelSHAP_Background.csv")
+
+		For i = 1 To Lines.Size - 1
+
+			Dim Line As String
+
+			Line = Lines.Get(i)
+
+			If Line.Trim.Length = 0 Then Continue
+
+			Dim Values() As String
+
+			Values = Regex.Split(",", Line)
+
+			If Values.Length <> 16 Then
+
+				Log("Invalid background row: " & i)
+
+				Continue
+
+			End If
+
+			Dim Row As List
+
+			Row.Initialize
+
+			For j = 0 To 15
+
+				Row.Add(Values(j).Trim)
+
+			Next
+
+			BackgroundRows.Add(Row)
+
+		Next
+
+		Log("Background loaded successfully.")
+
+		Log("Background samples: " & BackgroundRows.Size)
+
+	Catch
+
+		Log("Background loading error: " & LastException)
+
+	End Try
+
+End Sub
+
+
+'==================================================
+' PREPARE PAIRWISE LINEAR SVM WEIGHTS
+'==================================================
+
+Public Sub PrepareSVMKernelWeights
+
+	Try
+
+		PairWeights.Initialize
+		PairBias.Initialize
+
+		Dim Offsets(8) As Int
+
+		Offsets(0) = 0
+
+		For i = 0 To 6
+
+			Offsets(i + 1) = _
+                Offsets(i) + NSupport.Get(i)
+
+		Next
+
+		Dim PairIndex As Int = 0
+
+		For i = 0 To 5
+
+			For j = i + 1 To 6
+
+				PairClassI(PairIndex) = i
+				PairClassJ(PairIndex) = j
+
+				Dim W(31) As Double
+
+				'--------------------------------
+				' Support vectors of class i
+				'--------------------------------
+
+				Dim CoeffRow1 As List
+
+				CoeffRow1 = Dual.Get(j - 1)
+
+				For k = Offsets(i) To Offsets(i + 1) - 1
+
+					Dim SVRow As List
+
+					SVRow = SupportVectors.Get(k)
+
+					Dim Coeff As Double
+
+					Coeff = CoeffRow1.Get(k)
+
+					For f = 0 To 30
+
+						W(f) = W(f) + _
+                            Coeff * SVRow.Get(f)
+
+					Next
+
+				Next
+
+				'--------------------------------
+				' Support vectors of class j
+				'--------------------------------
+
+				Dim CoeffRow2 As List
+
+				CoeffRow2 = Dual.Get(i)
+
+				For k = Offsets(j) To Offsets(j + 1) - 1
+
+					Dim SVRow As List
+
+					SVRow = SupportVectors.Get(k)
+
+					Dim Coeff As Double
+
+					Coeff = CoeffRow2.Get(k)
+
+					For f = 0 To 30
+
+						W(f) = W(f) + _
+                            Coeff * SVRow.Get(f)
+
+					Next
+
+				Next
+
+				'--------------------------------
+				' Save weights
+				'--------------------------------
+
+				Dim WeightList As List
+
+				WeightList.Initialize
+
+				For f = 0 To 30
+
+					WeightList.Add(W(f))
+
+				Next
+
+				PairWeights.Add(WeightList)
+
+				PairBias.Add(Intercepts.Get(PairIndex))
+
+				PairIndex = PairIndex + 1
+
+			Next
+
+		Next
+
+		Log("SVM pairwise weights prepared.")
+
+		Log("Number of classifiers: " & PairWeights.Size)
+
+	Catch
+
+		Log("SVM weight preparation error: " & LastException)
+
+	End Try
+
+End Sub
+
+
+'==================================================
+' ENCODE INPUT FOR SVM
+'
+' IMPORTANT:
+' First 23 categorical one-hot values
+' Then 8 standardized numerical values
+' Total = 31
+'==================================================
+
+Private Sub EncodeSVMInput(Raw As List) As List
+
+	Dim X As List
+
+	X.Initialize
+
+	If Raw.IsInitialized = False Or Raw.Size <> 16 Then
+
+		Return X
+
+	End If
+
+	'==================================
+	' CATEGORICAL FEATURES
+	'==================================
+
+	Dim CatIndices As List
+
+	CatIndices.Initialize
+
+	CatIndices.Add(0)
+	CatIndices.Add(4)
+	CatIndices.Add(5)
+	CatIndices.Add(8)
+	CatIndices.Add(9)
+	CatIndices.Add(11)
+	CatIndices.Add(14)
+	CatIndices.Add(15)
+
+	For i = 0 To 7
+
+		Dim Index As Int
+
+		Index = CatIndices.Get(i)
+
+		Dim SelectedValue As String
+
+		SelectedValue = Raw.Get(Index)
+
+		Dim Levels As List
+
+		Levels = Categories.Get(i)
+
+		Dim Found As Boolean = False
+
+		For j = 0 To Levels.Size - 1
+
+			Dim OneHotValue As Int = 0
+
+			If SelectedValue = Levels.Get(j) Then
+
+				OneHotValue = 1
+
+				Found = True
+
+			End If
+
+			X.Add(OneHotValue)
+
+		Next
+
+		If Found = False Then
+
+			Log("Unknown category: " & SelectedValue)
+
+			X.Clear
+
+			Return X
+
+		End If
+
+	Next
+
+	'==================================
+	' NUMERICAL FEATURES
+	'==================================
+
+	Dim NumIndices As List
+
+	NumIndices.Initialize
+
+	NumIndices.Add(1)
+	NumIndices.Add(2)
+	NumIndices.Add(3)
+	NumIndices.Add(6)
+	NumIndices.Add(7)
+	NumIndices.Add(10)
+	NumIndices.Add(12)
+	NumIndices.Add(13)
+
+	For i = 0 To 7
+
+		Dim Index As Int
+
+		Index = NumIndices.Get(i)
+
+		Dim Value As Double
+
+		Value = Raw.Get(Index)
+
+		Dim Mean As Double
+
+		Mean = NumericMean.Get(i)
+
+		Dim Scale As Double
+
+		Scale = NumericScale.Get(i)
+
+		X.Add((Value - Mean) / Scale)
+
+	Next
+
+	If X.Size <> 31 Then
+
+		X.Clear
+
+	End If
+
+	Return X
+
+End Sub
+
+
+'==================================================
+' PREDICT OBESITY CLASS
+'==================================================
+
+Public Sub PredictObesity( _
+    Gender As String, _
+    Age As Double, _
+    Height As Double, _
+    Weight As Double, _
+    FamilyHistory As String, _
+    FAVC As String, _
+    FCVC As Double, _
+    NCP As Double, _
+    CAEC As String, _
+    SMOKE As String, _
+    CH2O As Double, _
+    SCC As String, _
+    FAF As Double, _
+    TUE As Double, _
+    CALC As String, _
+    MTRANS As String) As String
+
+	If SVMModel.IsInitialized = False Then
+
+		Return "Model is not loaded"
+
+	End If
+
+	Dim Raw As List
+
+	Raw.Initialize
+
+	Raw.Add(Gender)
+	Raw.Add(Age)
+	Raw.Add(Height)
+	Raw.Add(Weight)
+	Raw.Add(FamilyHistory)
+	Raw.Add(FAVC)
+	Raw.Add(FCVC)
+	Raw.Add(NCP)
+	Raw.Add(CAEC)
+	Raw.Add(SMOKE)
+	Raw.Add(CH2O)
+	Raw.Add(SCC)
+	Raw.Add(FAF)
+	Raw.Add(TUE)
+	Raw.Add(CALC)
+	Raw.Add(MTRANS)
+
+	Dim X As List
+
+	X = EncodeSVMInput(Raw)
+
+	If X.Size <> 31 Then
+
+		Return "Invalid input"
+
+	End If
+
+	Dim Votes(7) As Int
+
+	For p = 0 To 20
+
+		Dim W As List
+
+		W = PairWeights.Get(p)
+
+		Dim Decision As Double
+
+		Decision = PairBias.Get(p)
+
+		For f = 0 To 30
+
+			Decision = Decision + _
+                W.Get(f) * X.Get(f)
+
+		Next
+
+		Dim i As Int
+
+		Dim j As Int
+
+		i = PairClassI(p)
+
+		j = PairClassJ(p)
+
+		If Decision > 0 Then
+
+			Votes(i) = Votes(i) + 1
+
+		Else
+
+			Votes(j) = Votes(j) + 1
+
+		End If
+
+	Next
+
+	Dim BestClass As Int = 0
+
+	For i = 1 To 6
+
+		If Votes(i) > Votes(BestClass) Then
+
+			BestClass = i
+
+		End If
+
+	Next
+
+	For i = 0 To 6
+
+		Log(Classes.Get(i) & " : " & Votes(i) & " votes")
+
+	Next
+
+	Return Classes.Get(BestClass)
+
+End Sub
+
+
+'==================================================
+' GET TARGET CLASS SCORE
+'==================================================
+
+Private Sub GetTargetClassScore(Raw As List, _
+    TargetClass As Int) As Double
+
+	Dim X As List
+
+	X = EncodeSVMInput(Raw)
+
+	If X.Size <> 31 Then
+
+		Return 0
+
+	End If
+
+	Dim Votes(7) As Int
+
+	For p = 0 To 20
+
+		Dim W As List
+
+		W = PairWeights.Get(p)
+
+		Dim Decision As Double
+
+		Decision = PairBias.Get(p)
+
+		For f = 0 To 30
+
+			Decision = Decision + _
+                W.Get(f) * X.Get(f)
+
+		Next
+
+		Dim i As Int
+
+		Dim j As Int
+
+		i = PairClassI(p)
+
+		j = PairClassJ(p)
+
+		If Decision > 0 Then
+
+			Votes(i) = Votes(i) + 1
+
+		Else
+
+			Votes(j) = Votes(j) + 1
+
+		End If
+
+	Next
+
+	Return Votes(TargetClass) / 6.0
+
+End Sub
+
+
+'==================================================
+' SELECT RANDOM BACKGROUND SAMPLES
+'==================================================
+
+Private Sub SelectBackgroundSamples(Count As Int) As List
+
+	Dim SelectedRows As List
+
+	SelectedRows.Initialize
+
+	Dim Indices As List
+
+	Indices.Initialize
+
+	For i = 0 To BackgroundRows.Size - 1
+
+		Indices.Add(i)
+
+	Next
+
+	' Fisher-Yates shuffle
+
+	For i = Indices.Size - 1 To 1 Step -1
+
+		Dim j As Int
+
+		j = Rnd(0, i + 1)
+
+		Dim Temp As Object
+
+		Temp = Indices.Get(i)
+
+		Indices.Set(i, Indices.Get(j))
+
+		Indices.Set(j, Temp)
+
+	Next
+
+	Dim N As Int
+
+	N = Min(Count, Indices.Size)
+
+	For i = 0 To N - 1
+
+		Dim Index As Int
+
+		Index = Indices.Get(i)
+
+		SelectedRows.Add(BackgroundRows.Get(Index))
+
+	Next
+
+	Return SelectedRows
+
+End Sub
+
+
+'==================================================
+' GENERATE COALITIONS
+'==================================================
+
+Private Sub GenerateCoalitions(NumberOfCoalitions As Int) As List
+
+	Dim Result As List
+
+	Result.Initialize
+
+	Dim Used As Map
+
+	Used.Initialize
+
+	'----------------------------------
+	' Single-feature coalitions
+	'----------------------------------
+
+	For i = 0 To 15
+
+		Dim Mask As Int
+
+		Mask = Bit.ShiftLeft(1, i)
+
+		Result.Add(Mask)
+
+		Used.Put(Mask, True)
+
+	Next
+
+	'----------------------------------
+	' All except one feature
+	'----------------------------------
+
+	For i = 0 To 15
+
+		Dim Mask As Int
+
+		Mask = 65535 - Bit.ShiftLeft(1, i)
+
+		Result.Add(Mask)
+
+		Used.Put(Mask, True)
+
+	Next
+
+	'----------------------------------
+	' Random coalitions
+	'----------------------------------
+
+	Do While Result.Size < NumberOfCoalitions
+
+		Dim S As Int
+
+		S = Rnd(1, 16)
+
+		Dim FeatureOrder As List
+
+		FeatureOrder.Initialize
+
+		For i = 0 To 15
+
+			FeatureOrder.Add(i)
+
+		Next
+
+		For i = 15 To 1 Step -1
+
+			Dim j As Int
+
+			j = Rnd(0, i + 1)
+
+			Dim Temp As Object
+
+			Temp = FeatureOrder.Get(i)
+
+			FeatureOrder.Set(i, FeatureOrder.Get(j))
+
+			FeatureOrder.Set(j, Temp)
+
+		Next
+
+		Dim Mask As Int = 0
+
+		For i = 0 To S - 1
+
+			Dim FeatureIndex As Int
+
+			FeatureIndex = FeatureOrder.Get(i)
+
+			Mask = Mask + Bit.ShiftLeft(1, FeatureIndex)
+
+		Next
+
+		If Used.ContainsKey(Mask) = False Then
+
+			Used.Put(Mask, True)
+
+			Result.Add(Mask)
+
+		End If
+
+	Loop
+
+	Return Result
+
+End Sub
+
+
+'==================================================
+' COMBINATION
+'==================================================
+
+Private Sub Combination(N As Int, R As Int) As Double
+
+	If R > N - R Then
+
+		R = N - R
+
+	End If
+
+	Dim Result As Double = 1
+
+	For i = 1 To R
+
+		Result = Result * (N - R + i) / i
+
+	Next
+
+	Return Result
+
+End Sub
+
+
+'==================================================
+' KERNEL WEIGHT
+'==================================================
+
+Private Sub CalculateKernelWeight(Mask As Int) As Double
+
+	Dim S As Int = 0
+
+	For i = 0 To 15
+
+		If Bit.And(Mask, Bit.ShiftLeft(1, i)) <> 0 Then
+
+			S = S + 1
+
+		End If
+
+	Next
+
+	If S = 0 Or S = 16 Then
+
+		Return 0
+
+	End If
+
+	Dim C As Double
+
+	C = Combination(16, S)
+
+	Return 15 / (C * S * (16 - S))
+
+End Sub
+
+
+'==================================================
+' BUILD HYBRID SAMPLE
+'==================================================
+
+Private Sub BuildHybridSample(InputValues As List, _
+    Background As List, Mask As Int) As List
+
+	Dim Hybrid As List
+
+	Hybrid.Initialize
+
+	For i = 0 To 15
+
+		If Bit.And(Mask, Bit.ShiftLeft(1, i)) <> 0 Then
+
+			Hybrid.Add(InputValues.Get(i))
+
+		Else
+
+			Hybrid.Add(Background.Get(i))
+
+		End If
+
+	Next
+
+	Return Hybrid
+
+End Sub
+
+
+'==================================================
+' SOLVE LINEAR SYSTEM
+' Gaussian elimination with partial pivoting
+'==================================================
+
+Private Sub SolveLinearSystem(A(,) As Double, _
+    B() As Double, N As Int) As List
+
+	Dim Result As List
+
+	Result.Initialize
+
+	For k = 0 To N - 1
+
+		Dim MaxRow As Int = k
+
+		Dim MaxValue As Double
+
+		MaxValue = Abs(A(k, k))
+
+		For i = k + 1 To N - 1
+
+			If Abs(A(i, k)) > MaxValue Then
+
+				MaxValue = Abs(A(i, k))
+
+				MaxRow = i
+
+			End If
+
+		Next
+
+		If MaxValue < 0.000000000001 Then
+
+			Log("Singular matrix in KernelSHAP.")
+
+			Return Result
+
+		End If
+
+		'----------------------------------
+		' Swap rows
+		'----------------------------------
+
+		If MaxRow <> k Then
+
+			For j = k To N - 1
+
+				Dim Temp As Double
+
+				Temp = A(k, j)
+
+				A(k, j) = A(MaxRow, j)
+
+				A(MaxRow, j) = Temp
+
+			Next
+
+			Dim TempB As Double
+
+			TempB = B(k)
+
+			B(k) = B(MaxRow)
+
+			B(MaxRow) = TempB
+
+		End If
+
+		'----------------------------------
+		' Normalize pivot row
+		'----------------------------------
+
+		Dim Pivot As Double
+
+		Pivot = A(k, k)
+
+		For j = k To N - 1
+
+			A(k, j) = A(k, j) / Pivot
+
+		Next
+
+		B(k) = B(k) / Pivot
+
+		'----------------------------------
+		' Eliminate other rows
+		'----------------------------------
+
+		For i = 0 To N - 1
+
+			If i <> k Then
+
+				Dim Factor As Double
+
+				Factor = A(i, k)
+
+				For j = k To N - 1
+
+					A(i, j) = A(i, j) - _
+                        Factor * A(k, j)
+
+				Next
+
+				B(i) = B(i) - Factor * B(k)
+
+			End If
+
+		Next
+
+	Next
+
+	For i = 0 To N - 1
+
+		Result.Add(B(i))
+
+	Next
+
+	Return Result
+
+End Sub
+
+
+'==================================================
+' MAIN KERNELSHAP FUNCTION
+'==================================================
+
+Public Sub CalculateKernelSHAP( _
+    InputValues As List, _
+    BackgroundSampleCount As Int) As Map
+
+	Dim Output As Map
+
+	Output.Initialize
+
+	'----------------------------------
+	' Check inputs
+	'----------------------------------
+
+	If InputValues.IsInitialized = False Or InputValues.Size <> 16 Then
+
+		Output.Put("error", "Invalid input vector.")
+
+		Return Output
+
+	End If
+
+	If BackgroundRows.IsInitialized = False Or BackgroundRows.Size = 0 Then
+
+		Output.Put("error", "Background not loaded.")
+
+		Return Output
+
+	End If
+
+	If PairWeights.IsInitialized = False Or PairWeights.Size <> 21 Then
+
+		Output.Put("error", "SVM weights not prepared.")
+
+		Return Output
+
+	End If
+
+	'==================================
+	' 1. Encode original input
+	'==================================
+
+	Dim OriginalX As List
+
+	OriginalX = EncodeSVMInput(InputValues)
+
+	If OriginalX.Size <> 31 Then
+
+		Output.Put("error", "Invalid input encoding.")
+
+		Return Output
+
+	End If
+
+	'==================================
+	' 2. Determine target class
+	'==================================
+
+	Dim OriginalScores(7) As Int
+
+	For p = 0 To 20
+
+		Dim W As List
+
+		W = PairWeights.Get(p)
+
+		Dim Decision As Double
+
+		Decision = PairBias.Get(p)
+
+		For f = 0 To 30
+
+			Decision = Decision + _
+                W.Get(f) * OriginalX.Get(f)
+
+		Next
+
+		Dim i As Int
+
+		Dim j As Int
+
+		i = PairClassI(p)
+
+		j = PairClassJ(p)
+
+		If Decision > 0 Then
+
+			OriginalScores(i) = OriginalScores(i) + 1
+
+		Else
+
+			OriginalScores(j) = OriginalScores(j) + 1
+
+		End If
+
+	Next
+
+	Dim TargetClass As Int = 0
+
+	For i = 1 To 6
+
+		If OriginalScores(i) > OriginalScores(TargetClass) Then
+
+			TargetClass = i
+
+		End If
+
+	Next
+
+	Dim OriginalOutput As Double
+
+	OriginalOutput = OriginalScores(TargetClass) / 6.0
+
+	Log("Target class: " & Classes.Get(TargetClass))
+
+	Log("Target class votes: " & OriginalScores(TargetClass))
+
+	Log("Target voting score: " & OriginalOutput)
+
+	'==================================
+	' 3. Select background samples
+	'==================================
+
+	Dim BGSamples As List
+
+	BGSamples = SelectBackgroundSamples( _
+        Max(1, BackgroundSampleCount))
+
+	If BGSamples.Size = 0 Then
+
+		Output.Put("error", "No background samples selected.")
+
+		Return Output
+
+	End If
+
+	'==================================
+	' 4. Calculate base value
+	'==================================
+
+	Dim BaseValue As Double = 0
+
+	For i = 0 To BGSamples.Size - 1
+
+		Dim BG As List
+
+		BG = BGSamples.Get(i)
+
+		Dim Score As Double
+
+		Score = GetTargetClassScore(BG, TargetClass)
+
+		BaseValue = BaseValue + Score
+
+	Next
+
+	BaseValue = BaseValue / BGSamples.Size
+
+	'==================================
+	' 5. Generate coalitions
+	'==================================
+
+	Dim Coalitions As List
+
+	Coalitions = GenerateCoalitions(SHAPCoalitionCount)
+
+	Dim N As Int = 17
+
+	Dim A(17, 17) As Double
+
+	Dim B(17) As Double
+
+	'==================================
+	' 6. KernelSHAP regression
+	'==================================
+
+	For c = 0 To Coalitions.Size - 1
+
+		Dim Mask As Int
+
+		Mask = Coalitions.Get(c)
+
+		Dim KernelWeight As Double
+
+		KernelWeight = CalculateKernelWeight(Mask)
+
+		If KernelWeight <= 0 Then Continue
+
+		Dim CoalitionValue As Double = 0
+
+		For bb = 0 To BGSamples.Size - 1
+
+			Dim Background As List
+
+			Background = BGSamples.Get(bb)
+
+			Dim Hybrid As List
+
+			Hybrid = BuildHybridSample( _
+                InputValues, Background, Mask)
+
+			CoalitionValue = CoalitionValue + _
+                GetTargetClassScore(Hybrid, TargetClass)
+
+		Next
+
+		CoalitionValue = CoalitionValue / BGSamples.Size
+
+		Dim Y As Double
+
+		Y = CoalitionValue - BaseValue
+
+		'----------------------------------
+		' Add weighted observations
+		'----------------------------------
+
+		For i = 0 To 15
+
+			Dim BitI As Int
+
+			BitI = Bit.And(Mask, Bit.ShiftLeft(1, i))
+
+			If BitI <> 0 Then
+
+				B(i) = B(i) + KernelWeight * Y
+
+				For j = 0 To 15
+
+					Dim BitJ As Int
+
+					BitJ = Bit.And(Mask, Bit.ShiftLeft(1, j))
+
+					If BitJ <> 0 Then
+
+						A(i, j) = A(i, j) + KernelWeight
+
+					End If
+
+				Next
+
+			End If
+
+		Next
+
+	Next
+
+	'==================================
+	' 7. Regularization
+	'==================================
+
+	For i = 0 To 15
+
+		A(i, i) = A(i, i) + 0.00000001
+
+	Next
+
+	'==================================
+	' 8. SHAP sum constraint
+	'==================================
+
+	For i = 0 To 15
+
+		A(i, 16) = 1
+
+		A(16, i) = 1
+
+	Next
+
+	A(16, 16) = 0
+
+	B(16) = OriginalOutput - BaseValue
+
+	'==================================
+	' 9. Solve linear system
+	'==================================
+
+	Dim SHAP As List
+
+	SHAP = SolveLinearSystem(A, B, N)
+
+	If SHAP.Size <> 17 Then
+
+		Output.Put("error", "SHAP regression failed.")
+
+		Return Output
+
+	End If
+
+	'==================================
+	' 10. Prepare output
+	'==================================
+
+	Dim SHAPValues As List
+
+	SHAPValues.Initialize
+
+	Dim SHAPSum As Double = 0
+
+	For i = 0 To 15
+
+		Dim Value As Double
+
+		Value = SHAP.Get(i)
+
+		SHAPValues.Add(Value)
+
+		SHAPSum = SHAPSum + Value
+
+	Next
+
+	Output.Put("target_class", Classes.Get(TargetClass))
+
+	Output.Put("target_class_index", TargetClass)
+
+	Output.Put("target_votes", OriginalScores(TargetClass))
+
+	Output.Put("base_value", BaseValue)
+
+	Output.Put("prediction_value", OriginalOutput)
+
+	Output.Put("shap_values", SHAPValues)
+
+	Output.Put("shap_sum", SHAPSum)
+
+	Output.Put("background_count", BGSamples.Size)
+
+	Output.Put("coalition_count", Coalitions.Size)
+
+	Output.Put("reconstructed_value", BaseValue + SHAPSum)
+
+	Log("KernelSHAP completed.")
+
+	Log("Target class: " & Classes.Get(TargetClass))
+
+	Log("Base value: " & BaseValue)
+
+	Log("Prediction value: " & OriginalOutput)
+
+	Log("SHAP sum: " & SHAPSum)
+
+	Log("Reconstructed value: " & (BaseValue + SHAPSum))
+
+	Return Output
+
+End Sub
+
+
+'==================================================
+' HEADER
+'==================================================
+
+Sub AddHeader
+
+	Dim L As Label
+
+	L.Initialize("")
+
+	L.Text = "OBESITY LEVEL PREDICTION"
+
+	L.TextSize = 20
+
+	L.TextColor = Colors.RGB(25, 75, 135)
+
+	L.Gravity = Gravity.CENTER
+
+	MainPanel.AddView(L, _
+        10dip, CurrentTop, PageWidth - 20dip, 40dip)
+
+	CurrentTop = CurrentTop + 50dip
+
+	Dim Info As Label
+
+	Info.Initialize("")
+
+	Info.Text = "Enter your information and press Predict."
+
+	Info.TextSize = 13
+
+	Info.TextColor = Colors.Gray
+
+	Info.Gravity = Gravity.CENTER
+
+	MainPanel.AddView(Info, _
+        10dip, CurrentTop, PageWidth - 20dip, 30dip)
+
+	CurrentTop = CurrentTop + 40dip
+
+End Sub
+
+
+'==================================================
+' ADD RADIO GROUP
+'==================================================
+
+'==================================================
+' ADD RADIO GROUP - FIXED VERSION
+' Each categorical feature has its own Panel
+'==================================================
+
+Sub AddRadioGroup(Feature As String, Caption As String, _
+    Options() As String, DefaultValue As String)
+
+	'----------------------------------
+	' Feature caption
+	'----------------------------------
+
+	Dim L As Label
+	L.Initialize("")
+	L.Text = Caption
+	L.TextSize = 15
+	L.TextColor = Colors.RGB(35, 55, 75)
+
+	MainPanel.AddView(L, _
+        15dip, CurrentTop, PageWidth - 30dip, 30dip)
+
+	CurrentTop = CurrentTop + 32dip
+
+	'----------------------------------
+	' Create independent Panel
+	'----------------------------------
+
+	Dim Rows As Int
+	Rows = Ceil(Options.Length / 2)
+
+	Dim PanelHeight As Int
+	PanelHeight = Rows * 38dip + 4dip
+
+	Dim GroupPanel As Panel
+	GroupPanel.Initialize("")
+
+	GroupPanel.Color = Colors.Transparent
+
+	MainPanel.AddView(GroupPanel, _
+        10dip, CurrentTop, PageWidth - 20dip, PanelHeight)
+
+	'----------------------------------
+	' Create independent RadioButton list
+	'----------------------------------
+
+	Dim GroupList As List
+	GroupList.Initialize
+
+	RadioGroups.Put(Feature, GroupList)
+
+	' Save default value
+	Selected.Put(Feature, DefaultValue)
+
+	'----------------------------------
+	' Add RadioButtons to this Panel only
+	'----------------------------------
+
+	For i = 0 To Options.Length - 1
+
+		Dim RB As RadioButton
+		RB.Initialize("rb")
+
+		RB.Text = Options(i)
+		RB.TextSize = 13
+		RB.TextColor = Colors.DarkGray
+
+		RB.Tag = Feature & "|" & Options(i)
+
+		Dim Row As Int
+		Row = Floor(i / 2)
+
+		Dim Col As Int
+		Col = i Mod 2
+
+		Dim X As Int
+		X = 5dip + Col * (PageWidth / 2 - 15dip)
+
+		Dim Y As Int
+		Y = Row * 38dip
+
+		GroupPanel.AddView(RB, _
+            X, Y, PageWidth / 2 - 20dip, 35dip)
+
+		GroupList.Add(RB)
+
+	Next
+
+	'----------------------------------
+	' Set default selection after adding
+	' all RadioButtons and registering group
+	'----------------------------------
+
+	For i = 0 To GroupList.Size - 1
+
+		Dim RB As RadioButton
+		RB = GroupList.Get(i)
+
+		Dim Parts() As String
+		Parts = Regex.Split("\|", RB.Tag)
+
+		If Parts.Length = 2 Then
+
+			If Parts(1) = DefaultValue Then
+				RB.Checked = True
+			Else
+				RB.Checked = False
+			End If
+
+		End If
+
+	Next
+
+	CurrentTop = CurrentTop + PanelHeight + 10dip
+
+End Sub
+
+'==================================================
+' RADIO BUTTON EVENT
+'==================================================
+
+'==================================================
+' RADIO BUTTON EVENT - FIXED VERSION
+'==================================================
+
+Sub rb_CheckedChange(Checked As Boolean)
+
+	' Ignore unchecked events
+	If Checked = False Then Return
+
+	Dim RB As RadioButton
+	RB = Sender
+
+	Dim Parts() As String
+	Parts = Regex.Split("\|", RB.Tag)
+
+	If Parts.Length <> 2 Then Return
+
+	Dim Feature As String
+	Feature = Parts(0)
+
+	Dim Value As String
+	Value = Parts(1)
+
+	If RadioGroups.ContainsKey(Feature) = False Then Return
+
+	'----------------------------------
+	' Update only the selected feature
+	'----------------------------------
+
+	Selected.Put(Feature, Value)
+
+	'----------------------------------
+	' Uncheck other buttons in the same group
+	'----------------------------------
+
+	Dim GroupList As List
+	GroupList = RadioGroups.Get(Feature)
+
+	For i = 0 To GroupList.Size - 1
+
+		Dim OtherRB As RadioButton
+		OtherRB = GroupList.Get(i)
+
+		If OtherRB <> RB Then
+
+			If OtherRB.Checked = True Then
+				OtherRB.Checked = False
+			End If
+
+		End If
+
+	Next
+
+	Log("Selected feature: " & Feature)
+	Log("Selected value: " & Value)
+
+End Sub
+
+'==================================================
+' ADD NUMERICAL SLIDER
+'
+' Scale = 0 : Integer
+' Scale = 1 : Divide slider value by 10
+'==================================================
+
+Sub AddSlider(Feature As String, Caption As String, _
+    MinValue As Int, MaxValue As Int, _
+    DefaultValue As Int, Scale As Int, DecimalPlaces As Int)
+
+	Dim L As Label
+
+	L.Initialize("")
+
+	L.Text = Caption
+
+	L.TextSize = 15
+
+	L.TextColor = Colors.RGB(35, 55, 75)
+
+	MainPanel.AddView(L, _
+        15dip, CurrentTop, PageWidth - 30dip, 25dip)
+
+	CurrentTop = CurrentTop + 27dip
+
+	Dim ValueLabel As Label
+
+	ValueLabel.Initialize("")
+
+	ValueLabel.TextSize = 14
+
+	ValueLabel.TextColor = Colors.RGB(20, 100, 170)
+
+	Dim DisplayValue As Double
+
+	DisplayValue = DefaultValue
+
+	If Scale = 1 Then
+
+		DisplayValue = DefaultValue / 10
+
+	End If
+
+	ValueLabel.Text = NumberFormat2( _
+        DisplayValue, 1, DecimalPlaces, DecimalPlaces, False)
+
+	MainPanel.AddView(ValueLabel, _
+        PageWidth - 90dip, CurrentTop - 25dip, _
+        75dip, 25dip)
+
+	SliderLabels.Put(Feature, ValueLabel)
+
+	Dim SB As SeekBar
+
+	SB.Initialize("sb")
+
+	SB.Max = MaxValue - MinValue
+
+	SB.Value = DefaultValue - MinValue
+
+	SB.Tag = Feature & "|" & MinValue & "|" & Scale
+
+	MainPanel.AddView(SB, _
+        15dip, CurrentTop, PageWidth - 30dip, 40dip)
+
+	Dim InitialValue As Double
+
+	InitialValue = DefaultValue
+
+	If Scale = 1 Then
+
+		InitialValue = DefaultValue / 10
+
+	End If
+
+	Selected.Put(Feature, InitialValue)
+
+	CurrentTop = CurrentTop + 48dip
+
+End Sub
+
+
+'==================================================
+' SEEKBAR EVENT
+'==================================================
+
+Sub sb_ValueChanged(Value As Int, UserChanged As Boolean)
+
+	Dim SB As SeekBar
+
+	SB = Sender
+
+	Dim Parts() As String
+
+	Parts = Regex.Split("\|", SB.Tag)
+
+	If Parts.Length <> 3 Then Return
+
+	Dim Feature As String
+
+	Feature = Parts(0)
+
+	Dim MinValue As Int
+
+	MinValue = Parts(1)
+
+	Dim Scale As Int
+
+	Scale = Parts(2)
+
+	Dim ActualValue As Double
+
+	ActualValue = Value + MinValue
+
+	If Scale = 1 Then
+
+		ActualValue = ActualValue / 10
+
+	End If
+
+	Selected.Put(Feature, ActualValue)
+
+	Dim L As Label
+
+	L = SliderLabels.Get(Feature)
+
+	L.Text = NumberFormat2( _
+        ActualValue, 1, Scale, Scale, False)
+
+End Sub
+
+
+'==================================================
+' BUILD INPUT VALUES
+'
+' Exact original feature order
+'==================================================
+
+Sub BuildInputValues As List
+
+	Dim Input As List
+
+	Input.Initialize
+
+	Input.Add(Selected.Get("Gender"))
+
+	Input.Add(Selected.Get("Age"))
+
+	' Height: cm to meter
+	Input.Add(Selected.Get("Height") / 100.0)
+
+	Input.Add(Selected.Get("Weight"))
+
+	Input.Add(Selected.Get("family_history_with_overweight"))
+
+	Input.Add(Selected.Get("FAVC"))
+
+	Input.Add(Selected.Get("FCVC"))
+
+	Input.Add(Selected.Get("NCP"))
+
+	Input.Add(Selected.Get("CAEC"))
+
+	Input.Add(Selected.Get("SMOKE"))
+
+	Input.Add(Selected.Get("CH2O"))
+
+	Input.Add(Selected.Get("SCC"))
+
+	Input.Add(Selected.Get("FAF"))
+
+	Input.Add(Selected.Get("TUE"))
+
+	Input.Add(Selected.Get("CALC"))
+
+	Input.Add(Selected.Get("MTRANS"))
+
+	Return Input
+
+End Sub
+
+
+'==================================================
+' PREDICTION BUTTON
+'==================================================
+
+Sub PredictButton_Click
+
+	PredictButton.Enabled = False
+
+	PredictButton.Text = "Calculating..."
+
+	Try
+
+		Dim InputValues As List
+
+		InputValues = BuildInputValues
+
+		LastInputValues.Initialize
+
+		For i = 0 To InputValues.Size - 1
+			LastInputValues.Add(InputValues.Get(i))
+		Next
+
+		LastPredictionValid = False
+
+		Dim Result As Map
+
+		Result = CalculateKernelSHAP( _
+            InputValues, BackgroundCount)
+
+		If Result.ContainsKey("error") Then
+
+			ToastMessageShow(Result.Get("error"), True)
+
+		Else
+
+			Dim TargetClass As String
+
+			TargetClass = Result.Get("target_class")
+			
+			LastPredictedClass = Result.Get("target_class_index")
+			LastPredictionValid = True
+
+			Dim PredictionValue As Double
+
+			PredictionValue = Result.Get("prediction_value")
+
+			Dim BaseValue As Double
+
+			BaseValue = Result.Get("base_value")
+
+			Dim SHAPValues As List
+
+			SHAPValues = Result.Get("shap_values")
+
+			Dim SHAPSum As Double
+
+			SHAPSum = Result.Get("shap_sum")
+
+			ResultPanel.Visible = True
+
+			ResultTitle.Text = _
+                "Predicted obesity level: " & TargetClass
+
+			ResultScore.Text = _
+                "Target-class voting score: " & _
+                NumberFormat2(PredictionValue, 1, 3, 3, False)
+
+			ResultBase.Text = _
+                "Base value: " & _
+                NumberFormat2(BaseValue, 1, 4, 4, False)
+
+			ResultSHAP.Text = _
+                "Sum of SHAP values: " & _
+                NumberFormat2(SHAPSum, 1, 4, 4, False)
+
+			ShowSHAPDetails(SHAPValues)
+
+			ToastMessageShow("Prediction completed.", False)
+
+		End If
+
+	Catch
+
+		Log("Prediction error: " & LastException)
+
+		ToastMessageShow( _
+            "Prediction error: " & LastException.Message, True)
+
+	End Try
+
+	PredictButton.Enabled = True
+
+	PredictButton.Text = "PREDICT & EXPLAIN"
+
+End Sub
+
+
+'==================================================
+' DISPLAY SHAP VALUES
+'==================================================
+
+Sub ShowSHAPDetails(SHAPValues As List)
+
+	'----------------------------------
+	' Remove previous results
+	'----------------------------------
+
+	For i = SHAPPanel.NumberOfViews - 1 To 0 Step -1
+
+		SHAPPanel.RemoveViewAt(i)
+
+	Next
+
+	'----------------------------------
+	' Feature names
+	'----------------------------------
+
+	Dim FeatureList As List
+
+	FeatureList = Array As String( _
+        "Gender", _
+        "Age", _
+        "Height", _
+        "Weight", _
+        "Family history", _
+        "FAVC", _
+        "FCVC", _
+        "NCP", _
+        "CAEC", _
+        "SMOKE", _
+        "CH2O", _
+        "SCC", _
+        "FAF", _
+        "TUE", _
+        "CALC", _
+        "MTRANS")
+
+	'----------------------------------
+	' Find maximum absolute SHAP
+	'----------------------------------
+
+	Dim MaxAbs As Double = 0
+
+	For i = 0 To 15
+
+		Dim V As Double
+
+		V = Abs(SHAPValues.Get(i))
+
+		If V > MaxAbs Then
+
+			MaxAbs = V
+
+		End If
+
+	Next
+
+	If MaxAbs = 0 Then
+
+		MaxAbs = 1
+
+	End If
+
+	'----------------------------------
+	' Panel position
+	'----------------------------------
+
+	SHAPPanel.Top = ResultPanel.Top + ResultPanel.Height + 15dip
+
+	SHAPPanel.Left = 15dip
+
+	SHAPPanel.Width = PageWidth - 30dip
+
+	SHAPPanel.Visible = True
+
+	Dim Top As Int = 10dip
+
+	'----------------------------------
+	' Title
+	'----------------------------------
+
+	Dim Title As Label
+
+	Title.Initialize("")
+
+	Title.Text = "SHAP FEATURE CONTRIBUTIONS"
+
+	Title.TextSize = 17
+
+	Title.TextColor = Colors.RGB(25, 75, 135)
+
+	Title.Gravity = Gravity.CENTER
+
+	SHAPPanel.AddView(Title, _
+        10dip, Top, PageWidth - 50dip, 35dip)
+
+	Top = Top + 45dip
+
+	'----------------------------------
+	' Explanation
+	'----------------------------------
+
+	Dim Info As Label
+
+	Info.Initialize("")
+
+	Info.Text = "Green: positive contribution | Red: negative contribution"
+
+	Info.TextSize = 10
+
+	Info.TextColor = Colors.Gray
+
+	SHAPPanel.AddView(Info, _
+        10dip, Top, PageWidth - 50dip, 25dip)
+
+	Top = Top + 32dip
+
+	'----------------------------------
+	' Draw feature bars
+	'----------------------------------
+
+	For i = 0 To 15
+
+		Dim V As Double
+
+		V = SHAPValues.Get(i)
+
+		Dim L As Label
+
+		L.Initialize("")
+
+		Dim SignText As String
+
+		If V >= 0 Then
+
+			SignText = "+"
+
+		Else
+
+			SignText = ""
+
+		End If
+
+		L.Text = FeatureList.Get(i) & " : " & _
+            SignText & NumberFormat2(V, 1, 4, 4, False)
+
+		L.TextSize = 12
+
+		L.TextColor = Colors.DarkGray
+
+		SHAPPanel.AddView(L, _
+            10dip, Top, PageWidth - 50dip, 23dip)
+
+		Top = Top + 25dip
+
+		'----------------------------------
+		' Background track
+		'----------------------------------
+
+		Dim TrackWidth As Int
+
+		TrackWidth = PageWidth - 60dip
+
+		Dim Track As Panel
+
+		Track.Initialize("")
+
+		Track.Color = Colors.RGB(230, 233, 238)
+
+		SHAPPanel.AddView(Track, _
+            10dip, Top, TrackWidth, 9dip)
+
+		'----------------------------------
+		' Center line
+		'----------------------------------
+
+		Dim Center As Int
+
+		Center = TrackWidth / 2
+
+		Dim Axis As Panel
+
+		Axis.Initialize("")
+
+		Axis.Color = Colors.DarkGray
+
+		Track.AddView(Axis, _
+            Center, 0, 1dip, 9dip)
+
+		'----------------------------------
+		' Contribution bar
+		'----------------------------------
+
+		Dim BarMaxWidth As Int
+
+		BarMaxWidth = Center - 2dip
+
+		Dim BarWidth As Int
+
+		BarWidth = Abs(V) / MaxAbs * BarMaxWidth
+
+		If BarWidth < 1dip And Abs(V) > 0 Then
+
+			BarWidth = 1dip
+
+		End If
+
+		If BarWidth > BarMaxWidth Then
+
+			BarWidth = BarMaxWidth
+
+		End If
+
+		Dim Bar As Panel
+
+		Bar.Initialize("")
+
+		If V >= 0 Then
+
+			Bar.Color = Colors.RGB(35, 160, 100)
+
+			Track.AddView(Bar, _
+                Center + 1dip, 0, BarWidth, 9dip)
+
+		Else
+
+			Bar.Color = Colors.RGB(220, 75, 75)
+
+			Track.AddView(Bar, _
+                Center - BarWidth, 0, BarWidth, 9dip)
+
+		End If
+
+		Top = Top + 18dip
+
+	Next
+
+	SHAPPanel.Height = Top + 15dip
+
+	'----------------------------------
+	' Position counterfactual panel
+	' below SHAP results
+	'----------------------------------
+
+	CFPanel.Top = SHAPPanel.Top + _
+    SHAPPanel.Height + 20dip
+
+	CFPanel.Visible = True
+
+	MainPanel.Height = CFPanel.Top + _
+    CFPanel.Height + 25dip
+
+	MainScrollView.Panel.Height = MainPanel.Height
+
+End Sub
+
+'==================================================
+' BUILD COUNTERFACTUAL USER INTERFACE
+'==================================================
+
+Sub BuildCounterfactualUI
+
+	CFPanel.Initialize("")
+	CFPanel.Color = Colors.White
+
+	MainPanel.AddView(CFPanel, _
+        15dip, 0, PageWidth - 30dip, 600dip)
+
+	CFPanel.Visible = False
+
+	Dim Top As Int = 10dip
+
+	'----------------------------------
+	' TITLE
+	'----------------------------------
+
+	Dim Title As Label
+	Title.Initialize("")
+
+	Title.Text = "COUNTERFACTUAL EXPLANATION"
+	Title.TextSize = 17
+	Title.TextColor = Colors.RGB(25, 75, 135)
+	Title.Gravity = Gravity.CENTER
+
+	CFPanel.AddView(Title, _
+        10dip, Top, PageWidth - 50dip, 35dip)
+
+	Top = Top + 45dip
+
+	'----------------------------------
+	' INFORMATION
+	'----------------------------------
+
+	Dim Info As Label
+	Info.Initialize("")
+
+	Info.Text = "Select the desired obesity class:"
+	Info.TextSize = 13
+	Info.TextColor = Colors.DarkGray
+
+	CFPanel.AddView(Info, _
+        10dip, Top, PageWidth - 50dip, 25dip)
+
+	Top = Top + 30dip
+
+	'----------------------------------
+	' TARGET CLASS SPINNER
+	'----------------------------------
+
+	TargetSpinner.Initialize("TargetSpinner")
+
+	For i = 0 To Classes.Size - 1
+		TargetSpinner.Add(Classes.Get(i))
+	Next
+
+	TargetSpinner.SelectedIndex = 0
+
+	CFPanel.AddView(TargetSpinner, _
+        10dip, Top, PageWidth - 50dip, 45dip)
+
+	Top = Top + 55dip
+
+	'----------------------------------
+	' MUTABLE FEATURE SELECTION
+	'----------------------------------
+
+	Dim FeatureTitle As Label
+	FeatureTitle.Initialize("")
+
+	FeatureTitle.Text = "Select features allowed to change:"
+	FeatureTitle.TextSize = 13
+	FeatureTitle.TextColor = Colors.DarkGray
+
+	CFPanel.AddView(FeatureTitle, _
+        10dip, Top, PageWidth - 50dip, 25dip)
+
+	Top = Top + 30dip
+
+	Dim FeatureNames As List
+
+	FeatureNames = Array As String( _
+        "Gender", _
+        "Age", _
+        "Height", _
+        "Weight", _
+        "Family history", _
+        "FAVC", _
+        "FCVC", _
+        "NCP", _
+        "CAEC", _
+        "SMOKE", _
+        "CH2O", _
+        "SCC", _
+        "FAF", _
+        "TUE", _
+        "CALC", _
+        "MTRANS")
+
+	For i = 0 To FeatureNames.Size - 1
+
+		Dim CB As CheckBox
+		CB.Initialize("cf")
+
+		CB.Text = FeatureNames.Get(i)
+		CB.TextSize = 12
+		CB.TextColor = Colors.DarkGray
+
+		' All features are mutable by default.
+		CB.Checked = True
+
+		CB.Tag = i
+
+		Dim Col As Int
+		Col = i Mod 2
+
+		Dim Row As Int
+		Row = Floor(i / 2)
+
+		Dim X As Int
+		X = 10dip + Col * (PageWidth / 2 - 20dip)
+
+		Dim Y As Int
+		Y = Top + Row * 38dip
+
+		CFPanel.AddView(CB, _
+            X, Y, PageWidth / 2 - 25dip, 35dip)
+
+		CFCheckBoxes.Put(i, CB)
+		CFMutable.Put(i, True)
+
+	Next
+
+	Top = Top + 8 * 38dip + 10dip
+
+	'----------------------------------
+	' GENERATE BUTTON
+	'----------------------------------
+
+	CFButton.Initialize("CFButton")
+
+	CFButton.Text = "GENERATE COUNTERFACTUAL"
+	CFButton.TextSize = 15
+	CFButton.TextColor = Colors.White
+	CFButton.Color = Colors.RGB(35, 145, 105)
+
+	CFPanel.AddView(CFButton, _
+        10dip, Top, PageWidth - 50dip, 50dip)
+
+	Top = Top + 65dip
+
+	'----------------------------------
+	' RESULT LABEL
+	'----------------------------------
+
+	CFResultLabel.Initialize("")
+
+	CFResultLabel.Text = ""
+	CFResultLabel.TextSize = 13
+	CFResultLabel.TextColor = Colors.DarkGray
+	CFResultLabel.Gravity = Gravity.TOP
+
+	CFPanel.AddView(CFResultLabel, _
+        10dip, Top, PageWidth - 50dip, 100dip)
+
+	CFPanel.Height = Top + 120dip
+
+End Sub
+
+'==================================================
+' COUNTERFACTUAL FEATURE CHECKBOX EVENT
+'==================================================
+
+Sub cf_CheckedChange(Checked As Boolean)
+
+	Dim CB As CheckBox
+	CB = Sender
+
+	Dim FeatureIndex As Int
+	FeatureIndex = CB.Tag
+
+	CFMutable.Put(FeatureIndex, Checked)
+
+	If Checked Then
+
+		Log("Mutable feature: " & CB.Text)
+
+	Else
+
+		Log("Fixed feature: " & CB.Text)
+
+	End If
+
+End Sub
+
+'==================================================
+' GET PREDICTED CLASS INDEX AND VOTING COUNTS
+'==================================================
+
+Private Sub CF_GetPrediction(Raw As List) As Map
+
+	Dim Output As Map
+	Output.Initialize
+
+	Output.Put("class_index", -1)
+
+	Dim Votes(7) As Int
+
+	Dim X As List
+	X = EncodeSVMInput(Raw)
+
+	If X.IsInitialized = False Or X.Size <> 31 Then
+		Return Output
+	End If
+
+	For p = 0 To 20
+
+		Dim W As List
+		W = PairWeights.Get(p)
+
+		Dim Decision As Double
+		Decision = PairBias.Get(p)
+
+		For f = 0 To 30
+			Decision = Decision + W.Get(f) * X.Get(f)
+		Next
+
+		Dim ClassI As Int
+		Dim ClassJ As Int
+
+		ClassI = PairClassI(p)
+		ClassJ = PairClassJ(p)
+
+		If Decision > 0 Then
+			Votes(ClassI) = Votes(ClassI) + 1
+		Else
+			Votes(ClassJ) = Votes(ClassJ) + 1
+		End If
+
+	Next
+
+	Dim BestClass As Int
+	BestClass = 0
+
+	For i = 1 To 6
+		If Votes(i) > Votes(BestClass) Then
+			BestClass = i
+		End If
+	Next
+
+	Dim VoteList As List
+	VoteList.Initialize
+
+	For i = 0 To 6
+		VoteList.Add(Votes(i))
+	Next
+
+	Output.Put("class_index", BestClass)
+	Output.Put("votes", VoteList)
+
+	Return Output
+
+End Sub
+
+'==================================================
+' GET NUMERICAL FEATURE RANGE FROM BACKGROUND
+'==================================================
+
+Private Sub CF_GetNumericRange(FeatureIndex As Int) As Double
+
+	Dim MinValue As Double = 1.0E+30
+	Dim MaxValue As Double = -1.0E+30
+
+	For i = 0 To BackgroundRows.Size - 1
+
+		Dim R As List
+		R = BackgroundRows.Get(i)
+
+		Dim V As Double
+		V = R.Get(FeatureIndex)
+
+		If V < MinValue Then MinValue = V
+		If V > MaxValue Then MaxValue = V
+
+	Next
+
+	Dim RangeValue As Double
+	RangeValue = MaxValue - MinValue
+
+	If RangeValue <= 0 Then RangeValue = 1
+
+	Return RangeValue
+
+End Sub
+
+
+'==================================================
+' CHECK NUMERICAL FEATURE
+'==================================================
+
+Private Sub CF_IsNumericFeature(Index As Int) As Boolean
+
+	Select Case Index
+
+		Case 1, 2, 3, 6, 7, 10, 12, 13
+			Return True
+
+		Case Else
+			Return False
+
+	End Select
+
+End Sub
+
+
+'==================================================
+' GOWER DISTANCE BETWEEN TWO RAW INSTANCES
+'==================================================
+
+Private Sub CF_GowerDistance(A As List, B As List, _
+    UseMutableOnly As Boolean) As Double
+
+	Dim TotalDistance As Double = 0
+	Dim FeatureCount As Int = 0
+
+	For i = 0 To 15
+
+		If UseMutableOnly Then
+
+			If CFMutable.Get(i) = False Then Continue
+
+		End If
+
+		Dim D As Double = 0
+
+		If CF_IsNumericFeature(i) Then
+
+			Dim VA As Double
+			Dim VB As Double
+
+			VA = A.Get(i)
+			VB = B.Get(i)
+
+			Dim FeatureRange As Double
+			FeatureRange = CF_GetNumericRange(i)
+
+			D = Abs(VA - VB) / FeatureRange
+
+			If D > 1 Then D = 1
+
+		Else
+
+			If A.Get(i) = B.Get(i) Then
+				D = 0
+			Else
+				D = 1
+			End If
+
+		End If
+
+		TotalDistance = TotalDistance + D
+		FeatureCount = FeatureCount + 1
+
+	Next
+
+	If FeatureCount = 0 Then Return 0
+
+	Return TotalDistance / FeatureCount
+
+End Sub
+
+'==================================================
+' COUNT CHANGED MUTABLE FEATURES
+'==================================================
+
+Private Sub CF_CountChangedFeatures(Original As List, _
+    Candidate As List) As Int
+
+	Dim Changed As Int = 0
+
+	For i = 0 To 15
+
+		If CFMutable.Get(i) = False Then Continue
+
+		Dim IsChanged As Boolean = False
+
+		If CF_IsNumericFeature(i) Then
+
+			Dim A As Double
+			Dim B As Double
+
+			A = Original.Get(i)
+			B = Candidate.Get(i)
+
+			If Abs(A - B) > 0.000001 Then
+				IsChanged = True
+			End If
+
+		Else
+
+			If Original.Get(i) <> Candidate.Get(i) Then
+				IsChanged = True
+			End If
+
+		End If
+
+		If IsChanged Then
+			Changed = Changed + 1
+		End If
+
+	Next
+
+	Return Changed
+
+End Sub
+
+'==================================================
+' PLAUSIBILITY: NEAREST BACKGROUND DISTANCE
+'==================================================
+
+Private Sub CF_GetPlausibility(Candidate As List) As Double
+
+	Dim MinimumDistance As Double = 1.0E+30
+
+	For i = 0 To BackgroundRows.Size - 1
+
+		Dim Background As List
+		Background = BackgroundRows.Get(i)
+
+		Dim D As Double
+		D = CF_GowerDistance(Candidate, Background, False)
+
+		If D < MinimumDistance Then
+			MinimumDistance = D
+		End If
+
+	Next
+
+	If MinimumDistance = 1.0E+30 Then
+		Return 1
+	End If
+
+	Return MinimumDistance
+
+End Sub
+
+'==================================================
+' EVALUATE COUNTERFACTUAL CANDIDATE
+'
+' Four objectives:
+' F1: Target-class achievement
+' F2: Gower proximity
+' F3: Sparsity
+' F4: Plausibility
+'==================================================
+
+Private Sub CF_EvaluateCandidate(Original As List, _
+    Candidate As List, TargetClass As Int) As List
+
+	Dim Objectives As List
+	Objectives.Initialize
+
+	'----------------------------------
+	' 1. Predict candidate using SVM
+	'----------------------------------
+
+	Dim Prediction As Map
+	Prediction = CF_GetPrediction(Candidate)
+
+	Dim PredictedClass As Int
+	PredictedClass = Prediction.Get("class_index")
+
+	If PredictedClass < 0 Then
+
+		Objectives.Add(1000.0)
+		Objectives.Add(1000.0)
+		Objectives.Add(1000.0)
+		Objectives.Add(1000.0)
+
+		Return Objectives
+
+	End If
+
+	Dim Votes As List
+	Votes = Prediction.Get("votes")
+
+	'----------------------------------
+	' 2. Target achievement objective
+	'----------------------------------
+
+	Dim F1 As Double = 0
+
+	If PredictedClass <> TargetClass Then
+
+		Dim TargetVotes As Int
+		TargetVotes = Votes.Get(TargetClass)
+
+		Dim MaxOtherVotes As Int = 0
+
+		For i = 0 To 6
+
+			If i = TargetClass Then Continue
+
+			If Votes.Get(i) > MaxOtherVotes Then
+				MaxOtherVotes = Votes.Get(i)
+			End If
+
+		Next
+
+		F1 = (MaxOtherVotes - TargetVotes + 1) / 6.0
+
+		If F1 < 0 Then F1 = 0
+
+	End If
+
+	'----------------------------------
+	' 3. Proximity objective
+	'----------------------------------
+
+	Dim F2 As Double
+
+	F2 = CF_GowerDistance( _
+        Original, Candidate, True)
+
+	'----------------------------------
+	' 4. Sparsity objective
+	'----------------------------------
+
+	Dim F3 As Double
+
+	F3 = CF_CountChangedFeatures( _
+        Original, Candidate)
+
+	'----------------------------------
+	' 5. Plausibility objective
+	'----------------------------------
+
+	Dim F4 As Double
+
+	F4 = CF_GetPlausibility(Candidate)
+
+	'----------------------------------
+	' Return objective vector
+	'----------------------------------
+
+	Objectives.Add(F1)
+	Objectives.Add(F2)
+	Objectives.Add(F3)
+	Objectives.Add(F4)
+
+	Return Objectives
+
+End Sub
+
+'==================================================
+' CHECK COUNTERFACTUAL FEASIBILITY
+'==================================================
+
+Private Sub CF_IsFeasible(Original As List, _
+    Candidate As List, TargetClass As Int) As Boolean
+
+	If Candidate.IsInitialized = False Then Return False
+
+	If Candidate.Size <> 16 Then Return False
+
+	'----------------------------------
+	' Check immutable features
+	'----------------------------------
+
+	For i = 0 To 15
+
+		If CFMutable.Get(i) = False Then
+
+			If Original.Get(i) <> Candidate.Get(i) Then
+				Return False
+			End If
+
+		End If
+
+	Next
+
+	'----------------------------------
+	' Check target prediction
+	'----------------------------------
+
+	Dim Prediction As Map
+	Prediction = CF_GetPrediction(Candidate)
+
+	If Prediction.Get("class_index") <> TargetClass Then
+		Return False
+	End If
+
+	Return True
+
+End Sub
+
+Sub CF_CloneCandidate(Source As List) As List
+	Dim Result As List
+	Result.Initialize
+
+	For i = 0 To Source.Size - 1
+		Result.Add(Source.Get(i))
+	Next
+
+	Return Result
+End Sub
+
+Sub CF_GetAllowedCategoryValues(FeatureIndex As Int) As List
+	Dim Values As List
+	Values.Initialize
+
+	For Each R As List In BackgroundRows
+		Dim V As String
+		V = R.Get(FeatureIndex)
+
+		If Values.IndexOf(V) = -1 Then
+			Values.Add(V)
+		End If
+	Next
+
+	Return Values
+End Sub
+
+Sub CF_RandomDouble(MinValue As Double, MaxValue As Double) As Double
+	If MaxValue <= MinValue Then Return MinValue
+
+	Dim U As Double
+	U = Rnd(0, 1000001) / 1000000
+
+	Return MinValue + U * (MaxValue - MinValue)
+End Sub
+
+Sub CF_RepairCandidate(Original As List, Candidate As List)
+	For i = 0 To 15
+
+		Dim IsMutable As Boolean
+		IsMutable = CFMutable.Get(i)
+
+		If IsMutable = False Then
+			Candidate.Set(i, Original.Get(i))
+
+		Else
+			If CF_IsNumericFeature(i) Then
+
+				Dim MinValue As Double
+				Dim MaxValue As Double
+				MinValue = 1.0E+30
+				MaxValue = -1.0E+30
+
+				For Each R As List In BackgroundRows
+					Dim V As Double
+					V = R.Get(i)
+
+					If V < MinValue Then MinValue = V
+					If V > MaxValue Then MaxValue = V
+				Next
+
+				Dim X As Double
+				X = Candidate.Get(i)
+
+				If X < MinValue Then X = MinValue
+				If X > MaxValue Then X = MaxValue
+
+				Candidate.Set(i, X)
+
+			Else
+
+				Dim Allowed As List
+				Allowed = CF_GetAllowedCategoryValues(i)
+
+				If Allowed.Size > 0 Then
+					Dim CurrentValue As String
+					CurrentValue = Candidate.Get(i)
+
+					If Allowed.IndexOf(CurrentValue) = -1 Then
+						Dim RandomIndex As Int
+						RandomIndex = Rnd(0, Allowed.Size)
+						Candidate.Set(i, Allowed.Get(RandomIndex))
+					End If
+				End If
+
+			End If
+		End If
+	Next
+End Sub
+
+Sub CF_CreateRandomCandidate(Original As List) As List
+	Dim Candidate As List
+	Candidate = CF_CloneCandidate(Original)
+
+	For i = 0 To 15
+
+		If CFMutable.Get(i) = True Then
+
+			If Rnd(0, 100) < 50 Then
+
+				If CF_IsNumericFeature(i) Then
+
+					Dim MinValue As Double
+					Dim MaxValue As Double
+					MinValue = 1.0E+30
+					MaxValue = -1.0E+30
+
+					For Each R As List In BackgroundRows
+						Dim V As Double
+						V = R.Get(i)
+
+						If V < MinValue Then MinValue = V
+						If V > MaxValue Then MaxValue = V
+					Next
+
+					Candidate.Set(i, _
+                        CF_RandomDouble(MinValue, MaxValue))
+
+				Else
+
+					Dim Allowed As List
+					Allowed = CF_GetAllowedCategoryValues(i)
+
+					If Allowed.Size > 0 Then
+						Dim RandomIndex As Int
+						RandomIndex = Rnd(0, Allowed.Size)
+						Candidate.Set(i, Allowed.Get(RandomIndex))
+					End If
+
+				End If
+			End If
+		End If
+	Next
+
+	CF_RepairCandidate(Original, Candidate)
+
+	Return Candidate
+End Sub
+
+Sub CF_CreateInitialPopulation(Original As List) As List
+	Dim Population As List
+	Population.Initialize
+
+	' Keep the original input as the first individual
+	Population.Add(CF_CloneCandidate(Original))
+
+	For i = 1 To CFPopulationSize - 1
+		Dim Candidate As List
+		Candidate = CF_CreateRandomCandidate(Original)
+
+		Population.Add(Candidate)
+	Next
+
+	Return Population
+End Sub
+
+Sub CF_Crossover(Original As List, _
+                 Parent1 As List, _
+                 Parent2 As List) As List
+
+	Dim Child As List
+	Child.Initialize
+
+	For i = 0 To 15
+
+		If CFMutable.Get(i) = False Then
+			Child.Add(Original.Get(i))
+
+		Else
+			If Rnd(0, 2) = 0 Then
+				Child.Add(Parent1.Get(i))
+			Else
+				Child.Add(Parent2.Get(i))
+			End If
+		End If
+
+	Next
+
+	CF_RepairCandidate(Original, Child)
+
+	Return Child
+End Sub
+
+Sub CF_Mutate(Original As List, Candidate As List)
+
+	For i = 0 To 15
+
+		If CFMutable.Get(i) = True Then
+
+			Dim MutationProbability As Double
+			MutationProbability = Rnd(0, 1000001) / 1000000
+
+			If MutationProbability < CFMutationRate Then
+
+				If CF_IsNumericFeature(i) Then
+
+					Dim MinValue As Double
+					Dim MaxValue As Double
+					MinValue = 1.0E+30
+					MaxValue = -1.0E+30
+
+					For Each R As List In BackgroundRows
+						Dim V As Double
+						V = R.Get(i)
+
+						If V < MinValue Then MinValue = V
+						If V > MaxValue Then MaxValue = V
+					Next
+
+					Candidate.Set(i, _
+                        CF_RandomDouble(MinValue, MaxValue))
+
+				Else
+
+					Dim Allowed As List
+					Allowed = CF_GetAllowedCategoryValues(i)
+
+					If Allowed.Size > 1 Then
+
+						Dim CurrentValue As String
+						CurrentValue = Candidate.Get(i)
+
+						Dim NewValue As String
+						NewValue = CurrentValue
+
+						Dim Attempts As Int
+						Attempts = 0
+
+						Do While NewValue = CurrentValue And Attempts < 20
+							Dim RandomIndex As Int
+							RandomIndex = Rnd(0, Allowed.Size)
+							NewValue = Allowed.Get(RandomIndex)
+							Attempts = Attempts + 1
+						Loop
+
+						Candidate.Set(i, NewValue)
+					End If
+
+				End If
+			End If
+		End If
+	Next
+
+	CF_RepairCandidate(Original, Candidate)
+
+End Sub
+
+Sub CF_CreateIndividualRecord(Candidate As List, _
+                              Original As List, _
+                              TargetClass As Int) As Map
+
+	Dim Individual As Map
+	Individual.Initialize
+
+	Dim Objectives As List
+	Objectives = CF_EvaluateCandidate(Original, Candidate, TargetClass)
+
+	Individual.Put("candidate", CF_CloneCandidate(Candidate))
+	Individual.Put("objectives", Objectives)
+	Individual.Put("rank", 0)
+	Individual.Put("crowding", 0.0)
+
+	Return Individual
+End Sub
+
+Sub CF_EvaluatePopulation(Population As List, _
+                          Original As List, _
+                          TargetClass As Int) As List
+
+	Dim EvaluatedPopulation As List
+	EvaluatedPopulation.Initialize
+
+	For i = 0 To Population.Size - 1
+
+		Dim Candidate As List
+		Candidate = Population.Get(i)
+
+		Dim Individual As Map
+		Individual = CF_CreateIndividualRecord( _
+            Candidate, Original, TargetClass)
+
+		EvaluatedPopulation.Add(Individual)
+
+	Next
+
+	Return EvaluatedPopulation
+End Sub
+
+Sub CF_Dominates(A As List, B As List) As Boolean
+
+	Dim BetterInOneObjective As Boolean
+	BetterInOneObjective = False
+
+	For i = 0 To 3
+
+		Dim ValueA As Double
+		Dim ValueB As Double
+
+		ValueA = A.Get(i)
+		ValueB = B.Get(i)
+
+		If ValueA > ValueB Then
+			Return False
+		End If
+
+		If ValueA < ValueB Then
+			BetterInOneObjective = True
+		End If
+
+	Next
+
+	Return BetterInOneObjective
+
+End Sub
+
+Sub CF_NondominatedSort(Population As List) As List
+
+	Dim N As Int
+	N = Population.Size
+
+	Dim DominatedSets As List
+	Dim DominationCounts As List
+
+	DominatedSets.Initialize
+	DominationCounts.Initialize
+
+	Dim FirstFront As List
+	FirstFront.Initialize
+
+	' Initialize domination information
+	For i = 0 To N - 1
+
+		Dim EmptySet As List
+		EmptySet.Initialize
+
+		DominatedSets.Add(EmptySet)
+		DominationCounts.Add(0)
+
+	Next
+
+	' Compare all pairs
+	For p = 0 To N - 1
+
+		Dim IndividualP As Map
+		IndividualP = Population.Get(p)
+
+		Dim ObjectivesP As List
+		ObjectivesP = IndividualP.Get("objectives")
+
+		For q = 0 To N - 1
+
+			If p <> q Then
+
+				Dim IndividualQ As Map
+				IndividualQ = Population.Get(q)
+
+				Dim ObjectivesQ As List
+				ObjectivesQ = IndividualQ.Get("objectives")
+
+				If CF_Dominates(ObjectivesP, ObjectivesQ) Then
+
+					Dim SetP As List
+					SetP = DominatedSets.Get(p)
+
+					SetP.Add(q)
+
+				Else If CF_Dominates(ObjectivesQ, ObjectivesP) Then
+
+					Dim CountP As Int
+					CountP = DominationCounts.Get(p)
+
+					DominationCounts.Set(p, CountP + 1)
+
+				End If
+
+			End If
+
+		Next
+
+		If DominationCounts.Get(p) = 0 Then
+
+			IndividualP.Put("rank", 0)
+			FirstFront.Add(p)
+
+		End If
+
+	Next
+
+	' Generate subsequent fronts
+	Dim Fronts As List
+	Fronts.Initialize
+
+	Fronts.Add(FirstFront)
+
+	Dim CurrentFront As List
+	CurrentFront = FirstFront
+
+	Dim Rank As Int
+	Rank = 0
+
+	Do While CurrentFront.Size > 0
+
+		Dim NextFront As List
+		NextFront.Initialize
+
+		For i = 0 To CurrentFront.Size - 1
+
+			Dim P As Int
+			P = CurrentFront.Get(i)
+
+			Dim SetP As List
+			SetP = DominatedSets.Get(P)
+
+			For j = 0 To SetP.Size - 1
+
+				Dim Q As Int
+				Q = SetP.Get(j)
+
+				Dim NewCount As Int
+				NewCount = DominationCounts.Get(Q) - 1
+
+				DominationCounts.Set(Q, NewCount)
+
+				If NewCount = 0 Then
+
+					Dim IndividualQ As Map
+					IndividualQ = Population.Get(Q)
+
+					IndividualQ.Put("rank", Rank + 1)
+
+					NextFront.Add(Q)
+
+				End If
+
+			Next
+
+		Next
+
+		If NextFront.Size > 0 Then
+			Fronts.Add(NextFront)
+		End If
+
+		CurrentFront = NextFront
+		Rank = Rank + 1
+
+	Loop
+
+	Return Fronts
+
+End Sub
+
+Sub CF_SortFrontByObjective(Front As List, _
+                            Population As List, _
+                            ObjectiveIndex As Int) As List
+
+	Dim Sorted As List
+	Sorted.Initialize
+
+	For i = 0 To Front.Size - 1
+		Sorted.Add(Front.Get(i))
+	Next
+
+	For i = 1 To Sorted.Size - 1
+
+		Dim CurrentIndex As Int
+		CurrentIndex = Sorted.Get(i)
+
+		Dim CurrentIndividual As Map
+		CurrentIndividual = Population.Get(CurrentIndex)
+
+		Dim CurrentObjectives As List
+		CurrentObjectives = CurrentIndividual.Get("objectives")
+
+		Dim CurrentValue As Double
+		CurrentValue = CurrentObjectives.Get(ObjectiveIndex)
+
+		Dim j As Int
+		j = i - 1
+
+		Do While j >= 0
+
+			Dim PreviousIndex As Int
+			PreviousIndex = Sorted.Get(j)
+
+			Dim PreviousIndividual As Map
+			PreviousIndividual = Population.Get(PreviousIndex)
+
+			Dim PreviousObjectives As List
+			PreviousObjectives = PreviousIndividual.Get("objectives")
+
+			Dim PreviousValue As Double
+			PreviousValue = PreviousObjectives.Get(ObjectiveIndex)
+
+			If PreviousValue <= CurrentValue Then Exit
+
+			Sorted.Set(j + 1, PreviousIndex)
+			j = j - 1
+
+		Loop
+
+		Sorted.Set(j + 1, CurrentIndex)
+
+	Next
+
+	Return Sorted
+
+End Sub
+
+Sub CF_CalculateCrowdingDistance(Front As List, _
+                                 Population As List)
+
+	If Front.Size = 0 Then Return
+
+	' Reset crowding distance
+	For i = 0 To Front.Size - 1
+
+		Dim Index As Int
+		Index = Front.Get(i)
+
+		Dim Individual As Map
+		Individual = Population.Get(Index)
+
+		Individual.Put("crowding", 0.0)
+
+	Next
+
+	' A front with one or two members
+	' receives maximum boundary distance
+	If Front.Size <= 2 Then
+
+		For i = 0 To Front.Size - 1
+
+			Dim Index As Int
+			Index = Front.Get(i)
+
+			Dim Individual As Map
+			Individual = Population.Get(Index)
+
+			Individual.Put("crowding", 1.0E+30)
+
+		Next
+
+		Return
+	End If
+
+	' Calculate distance for each objective
+	For ObjectiveIndex = 0 To 3
+
+		Dim Sorted As List
+		Sorted = CF_SortFrontByObjective( _
+            Front, Population, ObjectiveIndex)
+
+		Dim FirstIndex As Int
+		Dim LastIndex As Int
+
+		FirstIndex = Sorted.Get(0)
+		LastIndex = Sorted.Get(Sorted.Size - 1)
+
+		Dim FirstIndividual As Map
+		Dim LastIndividual As Map
+
+		FirstIndividual = Population.Get(FirstIndex)
+		LastIndividual = Population.Get(LastIndex)
+
+		Dim FirstObjectives As List
+		Dim LastObjectives As List
+
+		FirstObjectives = FirstIndividual.Get("objectives")
+		LastObjectives = LastIndividual.Get("objectives")
+
+		Dim MinValue As Double
+		Dim MaxValue As Double
+
+		MinValue = FirstObjectives.Get(ObjectiveIndex)
+		MaxValue = LastObjectives.Get(ObjectiveIndex)
+
+		' Boundary solutions
+		FirstIndividual.Put("crowding", 1.0E+30)
+		LastIndividual.Put("crowding", 1.0E+30)
+
+		Dim ObjectiveRange As Double
+		ObjectiveRange = MaxValue - MinValue
+
+		If ObjectiveRange > 0 Then
+
+			For j = 1 To Sorted.Size - 2
+
+				Dim CurrentIndex As Int
+				Dim PreviousIndex As Int
+				Dim NextIndex As Int
+
+				CurrentIndex = Sorted.Get(j)
+				PreviousIndex = Sorted.Get(j - 1)
+				NextIndex = Sorted.Get(j + 1)
+
+				Dim CurrentIndividual As Map
+				Dim PreviousIndividual As Map
+				Dim NextIndividual As Map
+
+				CurrentIndividual = Population.Get(CurrentIndex)
+				PreviousIndividual = Population.Get(PreviousIndex)
+				NextIndividual = Population.Get(NextIndex)
+
+				Dim CurrentObjectives As List
+				Dim PreviousObjectives As List
+				Dim NextObjectives As List
+
+				CurrentObjectives = CurrentIndividual.Get("objectives")
+				PreviousObjectives = PreviousIndividual.Get("objectives")
+				NextObjectives = NextIndividual.Get("objectives")
+
+				Dim PreviousValue As Double
+				Dim NextValue As Double
+
+				PreviousValue = PreviousObjectives.Get(ObjectiveIndex)
+				NextValue = NextObjectives.Get(ObjectiveIndex)
+
+				Dim Distance As Double
+				Distance = (NextValue - PreviousValue) / ObjectiveRange
+
+				Dim OldCrowding As Double
+				OldCrowding = CurrentIndividual.Get("crowding")
+
+				If OldCrowding < 1.0E+30 Then
+					CurrentIndividual.Put("crowding", _
+                        OldCrowding + Distance)
+				End If
+
+			Next
+
+		End If
+
+	Next
+
+End Sub
+
+Sub CF_CalculateAllCrowdingDistances(Fronts As List, _
+                                     Population As List)
+
+	For i = 0 To Fronts.Size - 1
+
+		Dim Front As List
+		Front = Fronts.Get(i)
+
+		CF_CalculateCrowdingDistance(Front, Population)
+
+	Next
+
+End Sub
+
+Sub CF_SelectParent(Population As List) As Map
+
+	Dim Index1 As Int
+	Dim Index2 As Int
+
+	Index1 = Rnd(0, Population.Size)
+	Index2 = Rnd(0, Population.Size)
+
+	Do While Population.Size > 1 And Index1 = Index2
+		Index2 = Rnd(0, Population.Size)
+	Loop
+
+	Dim Parent1 As Map
+	Dim Parent2 As Map
+
+	Parent1 = Population.Get(Index1)
+	Parent2 = Population.Get(Index2)
+
+	Dim Rank1 As Int
+	Dim Rank2 As Int
+
+	Rank1 = Parent1.Get("rank")
+	Rank2 = Parent2.Get("rank")
+
+	If Rank1 < Rank2 Then Return Parent1
+	If Rank2 < Rank1 Then Return Parent2
+
+	Dim Crowd1 As Double
+	Dim Crowd2 As Double
+
+	Crowd1 = Parent1.Get("crowding")
+	Crowd2 = Parent2.Get("crowding")
+
+	If Crowd1 > Crowd2 Then Return Parent1
+	If Crowd2 > Crowd1 Then Return Parent2
+
+	' Random selection when both criteria are equal
+	If Rnd(0, 2) = 0 Then
+		Return Parent1
+	Else
+		Return Parent2
+	End If
+
+End Sub
+
+Sub CF_SortFrontByCrowding(Front As List, _
+                           Population As List) As List
+
+	Dim Sorted As List
+	Sorted.Initialize
+
+	For i = 0 To Front.Size - 1
+		Sorted.Add(Front.Get(i))
+	Next
+
+	For i = 1 To Sorted.Size - 1
+
+		Dim CurrentIndex As Int
+		CurrentIndex = Sorted.Get(i)
+
+		Dim CurrentIndividual As Map
+		CurrentIndividual = Population.Get(CurrentIndex)
+
+		Dim CurrentCrowding As Double
+		CurrentCrowding = CurrentIndividual.Get("crowding")
+
+		Dim j As Int
+		j = i - 1
+
+		Do While j >= 0
+
+			Dim PreviousIndex As Int
+			PreviousIndex = Sorted.Get(j)
+
+			Dim PreviousIndividual As Map
+			PreviousIndividual = Population.Get(PreviousIndex)
+
+			Dim PreviousCrowding As Double
+			PreviousCrowding = PreviousIndividual.Get("crowding")
+
+			If PreviousCrowding >= CurrentCrowding Then Exit
+
+			Sorted.Set(j + 1, PreviousIndex)
+			j = j - 1
+
+		Loop
+
+		Sorted.Set(j + 1, CurrentIndex)
+
+	Next
+
+	Return Sorted
+
+End Sub
+
+Sub CF_CreateOffspringPopulation( _
+        ParentPopulation As List, _
+        Original As List) As List
+
+	Dim Offspring As List
+	Offspring.Initialize
+
+	For i = 0 To CFPopulationSize - 1
+
+		' Select two parents
+		Dim Parent1 As Map
+		Dim Parent2 As Map
+
+		Parent1 = CF_SelectParent(ParentPopulation)
+		Parent2 = CF_SelectParent(ParentPopulation)
+
+		' Extract candidate solutions
+		Dim Candidate1 As List
+		Dim Candidate2 As List
+
+		Candidate1 = Parent1.Get("candidate")
+		Candidate2 = Parent2.Get("candidate")
+
+		' Crossover
+		Dim Child As List
+
+		Child = CF_Crossover( _
+            Original, Candidate1, Candidate2)
+
+		' Mutation
+		CF_Mutate(Original, Child)
+
+		' Repair constraints
+		CF_RepairCandidate(Original, Child)
+
+		Offspring.Add(Child)
+
+	Next
+
+	Return Offspring
+
+End Sub
+
+Sub CF_CombinePopulations(ParentPopulation As List, _
+                          OffspringPopulation As List) As List
+
+	Dim Combined As List
+	Combined.Initialize
+
+	For i = 0 To ParentPopulation.Size - 1
+		Combined.Add(ParentPopulation.Get(i))
+	Next
+
+	For i = 0 To OffspringPopulation.Size - 1
+		Combined.Add(OffspringPopulation.Get(i))
+	Next
+
+	Return Combined
+
+End Sub
+
+Sub CF_EnvironmentalSelection( _
+        CombinedPopulation As List) As List
+
+	Dim NextPopulation As List
+	NextPopulation.Initialize
+
+	' Nondominated sorting
+	Dim Fronts As List
+	Fronts = CF_NondominatedSort(CombinedPopulation)
+
+	' Calculate crowding distances
+	CF_CalculateAllCrowdingDistances( _
+        Fronts, CombinedPopulation)
+
+	' Fill the next generation
+	For i = 0 To Fronts.Size - 1
+
+		If NextPopulation.Size >= CFPopulationSize Then Exit
+
+		Dim Front As List
+		Front = Fronts.Get(i)
+
+		Dim Remaining As Int
+		Remaining = CFPopulationSize - NextPopulation.Size
+
+		If Front.Size <= Remaining Then
+
+			' Add the complete front
+			For j = 0 To Front.Size - 1
+
+				Dim Index As Int
+				Index = Front.Get(j)
+
+				NextPopulation.Add( _
+                    CombinedPopulation.Get(Index))
+
+			Next
+
+		Else
+
+			' Sort the partial front by descending crowding distance
+			Dim SortedFront As List
+
+			SortedFront = CF_SortFrontByCrowding( _
+                Front, CombinedPopulation)
+
+			For j = 0 To Remaining - 1
+
+				Dim Index As Int
+				Index = SortedFront.Get(j)
+
+				NextPopulation.Add( _
+                    CombinedPopulation.Get(Index))
+
+			Next
+
+		End If
+
+	Next
+
+	Return NextPopulation
+
+End Sub
+
+Sub CF_RunNSGAII(Original As List, _
+                 TargetClassIndex As Int) As List
+
+	Dim EmptyResult As List
+	EmptyResult.Initialize
+
+	If Original.IsInitialized = False Then Return EmptyResult
+	If BackgroundRows.IsInitialized = False Then Return EmptyResult
+	If BackgroundRows.Size = 0 Then Return EmptyResult
+	If CFPopulationSize < 2 Then Return EmptyResult
+	If CFGenerations < 1 Then Return EmptyResult
+
+	'----------------------------------
+	' 1. Create initial population
+	'----------------------------------
+
+	Dim InitialPopulation As List
+	InitialPopulation = CF_CreateInitialPopulation(Original)
+
+	'----------------------------------
+	' 2. Evaluate initial population
+	'----------------------------------
+
+	Dim Population As List
+
+	Population = CF_EvaluatePopulation( _
+        InitialPopulation, Original, TargetClassIndex)
+
+	'----------------------------------
+	' 3. Initial ranking and crowding
+	'----------------------------------
+
+	Dim InitialFronts As List
+
+	InitialFronts = CF_NondominatedSort(Population)
+
+	CF_CalculateAllCrowdingDistances( _
+        InitialFronts, Population)
+
+	'----------------------------------
+	' 4. Evolutionary generations
+	'----------------------------------
+
+	For Generation = 1 To CFGenerations
+
+		' Generate offspring
+		Dim OffspringCandidates As List
+
+		OffspringCandidates = CF_CreateOffspringPopulation( _
+            Population, Original)
+
+		' Evaluate offspring
+		Dim OffspringPopulation As List
+
+		OffspringPopulation = CF_EvaluatePopulation( _
+            OffspringCandidates, Original, TargetClassIndex)
+
+		' Combine parent and offspring populations
+		Dim CombinedPopulation As List
+
+		CombinedPopulation = CF_CombinePopulations( _
+            Population, OffspringPopulation)
+
+		' Environmental selection
+		Population = CF_EnvironmentalSelection( _
+            CombinedPopulation)
+
+	Next
+
+	'----------------------------------
+	' 5. Final ranking
+	'----------------------------------
+
+	Dim FinalFronts As List
+
+	FinalFronts = CF_NondominatedSort(Population)
+
+	CF_CalculateAllCrowdingDistances( _
+        FinalFronts, Population)
+
+	Return Population
+
+End Sub
+
+Sub CF_TestNSGAII
+
+	If LastPredictionValid = False Then
+		ToastMessageShow("Please predict first.", True)
+		Return
+	End If
+
+	Dim TargetClassIndex As Int
+	TargetClassIndex = TargetSpinner.SelectedIndex
+
+	Dim ResultPopulation As List
+
+	ResultPopulation = CF_RunNSGAII( _
+        LastInputValues, TargetClassIndex)
+
+	Log("NSGA-II completed.")
+	Log("Final population size: " & ResultPopulation.Size)
+
+	Dim FeasibleCount As Int
+	FeasibleCount = 0
+
+	For i = 0 To ResultPopulation.Size - 1
+
+		Dim Individual As Map
+		Individual = ResultPopulation.Get(i)
+
+		Dim Candidate As List
+		Candidate = Individual.Get("candidate")
+
+		If CF_IsFeasible( _
+            LastInputValues, Candidate, TargetClassIndex) Then
+
+			FeasibleCount = FeasibleCount + 1
+
+		End If
+
+	Next
+
+	Log("Feasible solutions: " & FeasibleCount)
+
+End Sub
+
+Sub CF_IsBetterSolution(A As Map, B As Map) As Boolean
+
+	Dim ObjA As List
+	Dim ObjB As List
+
+	ObjA = A.Get("objectives")
+	ObjB = B.Get("objectives")
+
+	' F3: Sparsity
+	Dim F3A As Double
+	Dim F3B As Double
+
+	F3A = ObjA.Get(2)
+	F3B = ObjB.Get(2)
+
+	If F3A < F3B Then Return True
+	If F3A > F3B Then Return False
+
+	' F2: Proximity
+	Dim F2A As Double
+	Dim F2B As Double
+
+	F2A = ObjA.Get(1)
+	F2B = ObjB.Get(1)
+
+	If F2A < F2B - 0.0000001 Then Return True
+	If F2A > F2B + 0.0000001 Then Return False
+
+	' F4: Plausibility
+	Dim F4A As Double
+	Dim F4B As Double
+
+	F4A = ObjA.Get(3)
+	F4B = ObjB.Get(3)
+
+	If F4A < F4B - 0.0000001 Then Return True
+
+	Return False
+
+End Sub
+
+Sub CF_SelectBestSolution(Population As List, _
+                          Original As List, _
+                          TargetClassIndex As Int) As Map
+
+	Dim BestSolution As Map
+	BestSolution.Initialize
+
+	Dim FoundSolution As Boolean
+	FoundSolution = False
+
+	For i = 0 To Population.Size - 1
+
+		Dim Individual As Map
+		Individual = Population.Get(i)
+
+		Dim Candidate As List
+		Candidate = Individual.Get("candidate")
+
+		If CF_IsFeasible(Original, Candidate, TargetClassIndex) Then
+
+			If FoundSolution = False Then
+
+				BestSolution = Individual
+				FoundSolution = True
+
+			Else
+
+				If CF_IsBetterSolution( _
+                    Individual, BestSolution) Then
+
+					BestSolution = Individual
+
+				End If
+
+			End If
+
+		End If
+
+	Next
+
+	If FoundSolution = False Then
+		Return Null
+	End If
+
+	Return BestSolution
+
+End Sub
+
+Sub CF_GetFeatureName(Index As Int) As String
+
+	Select Index
+
+		Case 0
+			Return "Gender"
+
+		Case 1
+			Return "Age"
+
+		Case 2
+			Return "Height (cm)"
+
+		Case 3
+			Return "Weight (kg)"
+
+		Case 4
+			Return "Family history with overweight"
+
+		Case 5
+			Return "FAVC"
+
+		Case 6
+			Return "FCVC"
+
+		Case 7
+			Return "NCP"
+
+		Case 8
+			Return "CAEC"
+
+		Case 9
+			Return "SMOKE"
+
+		Case 10
+			Return "CH2O"
+
+		Case 11
+			Return "SCC"
+
+		Case 12
+			Return "FAF"
+
+		Case 13
+			Return "TUE"
+
+		Case 14
+			Return "CALC"
+
+		Case 15
+			Return "MTRANS"
+
+	End Select
+
+	Return "Feature " & Index
+
+End Sub
+
+Sub CF_FormatFeatureValue(Index As Int, Value As Object) As String
+
+	If CF_IsNumericFeature(Index) Then
+
+		Dim V As Double
+		V = Value
+
+		If Index = 1 Then
+			Return NumberFormat2(V, 1, 0, 0, False)
+
+		Else If Index = 2 Then
+			Return NumberFormat2(V * 100, 1, 2, 2, False)
+
+		Else If Index = 3 Then
+			Return NumberFormat2(V, 1, 2, 2, False)
+
+		Else
+			Return NumberFormat2(V, 1, 2, 2, False)
+		End If
+
+	Else
+
+		Return Value
+
+	End If
+
+End Sub
+
+Sub CF_IsFeatureChanged(Index As Int, _
+                        OriginalValue As Object, _
+                        NewValue As Object) As Boolean
+
+	If CF_IsNumericFeature(Index) Then
+
+		Dim A As Double
+		Dim B As Double
+
+		A = OriginalValue
+		B = NewValue
+
+		If Abs(A - B) > 0.000001 Then
+			Return True
+		Else
+			Return False
+		End If
+
+	Else
+
+		If OriginalValue <> NewValue Then
+			Return True
+		Else
+			Return False
+		End If
+
+	End If
+
+End Sub
+
+Sub CF_BuildExplanation(Original As List, _
+                        Candidate As List) As String
+
+	Dim Result As String
+	Result = "RECOMMENDED COUNTERFACTUAL CHANGES" & CRLF
+	Result = Result & "--------------------------------" & CRLF
+
+	Dim ChangedCount As Int
+	ChangedCount = 0
+
+	For i = 0 To 15
+
+		Dim OriginalValue As Object
+		Dim NewValue As Object
+
+		OriginalValue = Original.Get(i)
+		NewValue = Candidate.Get(i)
+
+		If CF_IsFeatureChanged(i, OriginalValue, NewValue) Then
+
+			ChangedCount = ChangedCount + 1
+
+			Result = Result & CRLF
+			Result = Result & CF_GetFeatureName(i) & CRLF
+
+			Result = Result & "Original: " & _
+                CF_FormatFeatureValue(i, OriginalValue) & CRLF
+
+			Result = Result & "Recommended: " & _
+                CF_FormatFeatureValue(i, NewValue) & CRLF
+
+		End If
+
+	Next
+
+	If ChangedCount = 0 Then
+
+		Result = Result & CRLF
+		Result = Result & _
+            "No changes are required. The original input already belongs to the selected target class."
+
+	Else
+
+		Result = Result & CRLF
+		Result = Result & "Total changed features: " & ChangedCount
+
+	End If
+
+	Return Result
+
+End Sub
+
+Sub CFButton_Click
+
+	If LastPredictionValid = False Then
+		ToastMessageShow("Please predict first.", True)
+		Return
+	End If
+
+	If TargetSpinner.SelectedIndex < 0 Then
+		ToastMessageShow("Please select a target class.", True)
+		Return
+	End If
+
+	' Get target class index
+	Dim TargetClassIndex As Int
+	TargetClassIndex = TargetSpinner.SelectedIndex
+
+	' Check whether at least one feature is mutable
+	Dim HasMutableFeature As Boolean
+	HasMutableFeature = False
+
+	For i = 0 To 15
+		If CFMutable.Get(i) = True Then
+			HasMutableFeature = True
+			Exit
+		End If
+	Next
+
+	If HasMutableFeature = False Then
+		CFResultLabel.Text = _
+            "Please select at least one feature that can be changed."
+		Return
+	End If
+
+	CFButton.Enabled = False
+	CFResultLabel.Text = "Generating counterfactual explanation..." & CRLF & _
+                         "Please wait."
+
+	'----------------------------------
+	' Run NSGA-II
+	'----------------------------------
+
+	Dim FinalPopulation As List
+
+	FinalPopulation = CF_RunNSGAII( _
+        LastInputValues, TargetClassIndex)
+
+	'----------------------------------
+	' Select best feasible solution
+	'----------------------------------
+
+	Dim BestSolution As Map
+
+	BestSolution = CF_SelectBestSolution( _
+        FinalPopulation, LastInputValues, TargetClassIndex)
+
+	CFButton.Enabled = True
+
+	'----------------------------------
+	' Check result
+	'----------------------------------
+
+	If BestSolution.IsInitialized = False Then
+
+		CFResultLabel.Text = _
+            "No feasible counterfactual was found." & CRLF & CRLF & _
+            "Try selecting additional mutable features or another target class."
+
+		CF_UpdateResultPanel
+		Return
+
+	End If
+
+	'----------------------------------
+	' Extract recommended candidate
+	'----------------------------------
+
+	Dim RecommendedValues As List
+	RecommendedValues = BestSolution.Get("candidate")
+
+	'----------------------------------
+	' Build explanation
+	'----------------------------------
+
+	Dim Explanation As String
+
+	Explanation = "TARGET CLASS: " & _
+        Classes.Get(TargetClassIndex) & CRLF & CRLF
+
+	Explanation = Explanation & _
+        CF_BuildExplanation(LastInputValues, RecommendedValues)
+
+	CFResultLabel.Text = Explanation
+
+	CF_UpdateResultPanel
+
+End Sub
+
+Sub CF_UpdateResultPanel
+
+	Dim Lines() As String
+	Lines = Regex.Split(CRLF, CFResultLabel.Text)
+
+	Dim RequiredHeight As Int
+	RequiredHeight = Lines.Length * 20dip + 20dip
+
+	If RequiredHeight < 100dip Then
+		RequiredHeight = 100dip
+	End If
+
+	CFResultLabel.Height = RequiredHeight
+
+	CFPanel.Height = _
+        CFResultLabel.Top + CFResultLabel.Height + 15dip
+
+	MainPanel.Height = _
+        CFPanel.Top + CFPanel.Height + 25dip
+
+	MainScrollView.Panel.Height = MainPanel.Height
+
+End Sub
